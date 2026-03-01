@@ -213,150 +213,196 @@ Server-side log (not visible to user):
 
 ### Type 1: Failing Open
 
-```python
-# ❌ VULNERABLE: Fails open on error
-def check_authorization(user, resource):
-    try:
-        return auth_service.is_allowed(user, resource)
-    except ConnectionError:
-        return True  # Auth service down? Let everyone in! 🚨
-    except Exception:
-        return True  # Unknown error? Let them in! 🚨
+```typescript
+// ❌ VULNERABLE: Fails open on error
+async function checkAuthorization(
+  user: string,
+  resource: string,
+): Promise<boolean> {
+  try {
+    return await authService.isAllowed(user, resource);
+  } catch (err) {
+    return true; // Auth service down? Let everyone in! 🚨
+  }
+}
 
-# ✅ SECURE: Fails closed on error
-def check_authorization(user, resource):
-    try:
-        return auth_service.is_allowed(user, resource)
-    except ConnectionError:
-        logger.error("Auth service unavailable")
-        return False  # Auth service down? Deny access! ✅
-    except Exception as e:
-        logger.error(f"Auth check failed: {e}")
-        return False  # Unknown error? Deny access! ✅
+// ✅ SECURE: Fails closed on error
+async function checkAuthorization(
+  user: string,
+  resource: string,
+): Promise<boolean> {
+  try {
+    return await authService.isAllowed(user, resource);
+  } catch (err) {
+    if (err instanceof ConnectionError) {
+      logger.error("Auth service unavailable");
+    } else {
+      logger.error(`Auth check failed: ${err}`);
+    }
+    return false; // Error? Deny access! ✅
+  }
+}
 ```
 
 ### Type 2: Unhandled Exceptions
 
-```python
-# ❌ VULNERABLE: No exception handling
-@app.route('/api/user/<int:user_id>')
-def get_user(user_id):
-    user = db.query(f"SELECT * FROM users WHERE id={user_id}")
-    return jsonify(user.to_dict())
-    # What if user_id doesn't exist? → NoneType error!
-    # What if database is down? → ConnectionError!
-    # What if user_id is negative? → Unexpected results!
+```typescript
+import { Request, Response, NextFunction } from "express";
 
-# ✅ SECURE: Comprehensive error handling
-@app.route('/api/user/<int:user_id>')
-def get_user(user_id):
-    try:
-        if user_id < 1:
-            return jsonify({"error": "Invalid user ID"}), 400
+// ❌ VULNERABLE: No exception handling
+app.get("/api/user/:userId", async (req: Request, res: Response) => {
+  const user = await db.query(
+    `SELECT * FROM users WHERE id=${req.params.userId}`,
+  );
+  res.json(user);
+  // What if userId doesn't exist? → TypeError!
+  // What if database is down? → ConnectionError!
+  // What if userId is negative? → Unexpected results!
+});
 
-        user = User.query.get(user_id)
-        if user is None:
-            return jsonify({"error": "User not found"}), 404
+// ✅ SECURE: Comprehensive error handling
+app.get(
+  "/api/user/:userId",
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const userId = Number(req.params.userId);
+      if (!Number.isInteger(userId) || userId < 1) {
+        return res.status(400).json({ error: "Invalid user ID" });
+      }
 
-        return jsonify(user.to_dict())
+      const user = await User.findByPk(userId);
+      if (!user) {
+        return res.status(404).json({ error: "User not found" });
+      }
 
-    except SQLAlchemyError as e:
-        logger.error(f"Database error fetching user {user_id}: {e}")
-        return jsonify({"error": "Service temporarily unavailable"}), 503
-    except Exception as e:
-        logger.error(f"Unexpected error: {e}", exc_info=True)
-        return jsonify({"error": "An error occurred"}), 500
+      res.json(user);
+    } catch (err) {
+      if (err instanceof DatabaseError) {
+        logger.error(
+          `Database error fetching user ${req.params.userId}: ${err}`,
+        );
+        return res
+          .status(503)
+          .json({ error: "Service temporarily unavailable" });
+      }
+      logger.error(`Unexpected error: ${err}`);
+      res.status(500).json({ error: "An error occurred" });
+    }
+  },
+);
 ```
 
 ### Type 3: Race Conditions
 
-```python
-# ❌ VULNERABLE: Race condition in balance check
-def withdraw(account_id, amount):
-    balance = get_balance(account_id)  # Check balance
-    # ← Another request could change balance HERE!
-    if balance >= amount:
-        set_balance(account_id, balance - amount)  # Deduct
-        return True
-    return False
+```typescript
+import { Sequelize } from "sequelize";
+const sequelize = new Sequelize(/* ... */);
 
-# ATTACK (TOCTOU — Time of Check, Time of Use):
-# Account has $1000
-# Thread 1: balance = get_balance() → $1000 ✅
-# Thread 2: balance = get_balance() → $1000 ✅ (concurrent!)
-# Thread 1: set_balance(1000 - 800) → $200
-# Thread 2: set_balance(1000 - 800) → $200
-# Result: TWO $800 withdrawals from $1000 account!
+// ❌ VULNERABLE: Race condition in balance check
+async function withdraw(accountId: number, amount: number): Promise<boolean> {
+  const balance = await getBalance(accountId); // Check balance
+  // ← Another request could change balance HERE!
+  if (balance >= amount) {
+    await setBalance(accountId, balance - amount); // Deduct
+    return true;
+  }
+  return false;
+}
 
-# ✅ SECURE: Use atomic database operations
-def withdraw(account_id, amount):
-    with db.begin():  # Atomic transaction
-        result = db.execute(
-            "UPDATE accounts SET balance = balance - :amt "
-            "WHERE id = :id AND balance >= :amt",
-            {"id": account_id, "amt": amount}
-        )
-        if result.rowcount == 0:
-            raise InsufficientFundsError()
-        # Only one thread can succeed!
+// ATTACK (TOCTOU — Time of Check, Time of Use):
+// Account has $1000
+// Thread 1: balance = getBalance() → $1000 ✅
+// Thread 2: balance = getBalance() → $1000 ✅ (concurrent!)
+// Thread 1: setBalance(1000 - 800) → $200
+// Thread 2: setBalance(1000 - 800) → $200
+// Result: TWO $800 withdrawals from $1000 account!
+
+// ✅ SECURE: Use atomic database operations
+async function withdrawSafe(accountId: number, amount: number): Promise<void> {
+  const [affectedRows] = await sequelize.query(
+    `UPDATE accounts SET balance = balance - :amt
+     WHERE id = :id AND balance >= :amt`,
+    { replacements: { id: accountId, amt: amount } },
+  );
+  if (affectedRows === 0) {
+    throw new Error("Insufficient funds");
+  }
+  // Only one request can succeed!
+}
 ```
 
 ### Type 4: NULL Pointer / Missing Parameter Handling
 
-```python
-# ❌ VULNERABLE: No null check
-def process_order(request):
-    order = request.get_json()
-    customer_name = order['customer']['name']  # KeyError if missing!
-    items = order['items']  # KeyError if missing!
-    total = sum(item['price'] for item in items)  # TypeError if no price!
+```typescript
+import Joi from "joi";
 
-# ✅ SECURE: Validate all expected fields
-from marshmallow import Schema, fields, validate, ValidationError
+// ❌ VULNERABLE: No null check
+function processOrder(req: Request) {
+  const order = req.body;
+  const customerName = order.customer.name; // TypeError if missing!
+  const items = order.items; // TypeError if missing!
+  const total = items.reduce((sum: number, item: any) => sum + item.price, 0); // NaN if no price!
+}
 
-class OrderSchema(Schema):
-    customer = fields.Dict(required=True)
-    items = fields.List(fields.Dict(), required=True, validate=validate.Length(min=1))
+// ✅ SECURE: Validate all expected fields
+const orderSchema = Joi.object({
+  customer: Joi.object({
+    name: Joi.string().required(),
+  }).required(),
+  items: Joi.array()
+    .items(Joi.object({ price: Joi.number().required() }))
+    .min(1)
+    .required(),
+});
 
-def process_order(request):
-    try:
-        schema = OrderSchema()
-        order = schema.load(request.get_json())
-    except ValidationError as e:
-        return jsonify({"errors": e.messages}), 400
+function processOrderSafe(req: Request, res: Response) {
+  const { error, value: order } = orderSchema.validate(req.body);
+  if (error) {
+    return res.status(400).json({ errors: error.details });
+  }
 
-    # Now we know all required fields exist
-    customer_name = order['customer'].get('name', 'Unknown')
-    items = order['items']
-    total = sum(item.get('price', 0) for item in items)
+  // Now we know all required fields exist
+  const customerName = order.customer.name;
+  const items = order.items;
+  const total = items.reduce((sum: number, item: any) => sum + item.price, 0);
+}
 ```
 
 ### Type 5: Resource Exhaustion (DoS via Error Handling)
 
-```python
-# ❌ VULNERABLE: Exception leaves resources locked
-def process_file(filepath):
-    lock = acquire_lock(filepath)
-    file_handle = open(filepath, 'r')
+```typescript
+import { Mutex } from "async-mutex";
 
-    data = parse(file_handle.read())  # If this throws...
+// ❌ VULNERABLE: Exception leaves resources locked
+async function processFile(filepath: string) {
+  const lock = await acquireLock(filepath);
+  const fileHandle = await fs.promises.open(filepath, "r");
 
-    file_handle.close()   # ... this never runs!
-    release_lock(lock)    # ... this never runs!
-    return data           # Resource leaked! Each failure locks a file!
+  const data = parse(await fileHandle.readFile("utf-8")); // If this throws...
 
-# ✅ SECURE: Try-finally ensures cleanup
-def process_file(filepath):
-    lock = acquire_lock(filepath)
-    try:
-        with open(filepath, 'r') as file_handle:
-            data = parse(file_handle.read())
-            return data
-    except ParseError as e:
-        logger.error(f"Parse error in {filepath}: {e}")
-        raise
-    finally:
-        release_lock(lock)  # ALWAYS releases, even on error ✅
+  await fileHandle.close(); // ... this never runs!
+  releaseLock(lock); // ... this never runs!
+  return data; // Resource leaked! Each failure locks a file!
+}
+
+// ✅ SECURE: Try-finally ensures cleanup
+async function processFileSafe(filepath: string) {
+  const lock = await acquireLock(filepath);
+  try {
+    const fileHandle = await fs.promises.open(filepath, "r");
+    try {
+      const content = await fileHandle.readFile("utf-8");
+      return parse(content);
+    } finally {
+      await fileHandle.close(); // ALWAYS closes, even on error ✅
+    }
+  } catch (err) {
+    logger.error(`Parse error in ${filepath}: ${err}`);
+    throw err;
+  } finally {
+    releaseLock(lock); // ALWAYS releases, even on error ✅
+  }
+}
 ```
 
 ---
@@ -509,150 +555,153 @@ $ wrk -t12 -c400 -d30s https://target.com/api/endpoint
 
 ### 1. Centralized Global Exception Handler
 
-```python
-# ✅ Global exception handler (Flask example)
-from flask import Flask, jsonify
-import logging
+```typescript
+import express, { Request, Response, NextFunction } from "express";
+import winston from "winston";
 
-app = Flask(__name__)
-logger = logging.getLogger('security')
+const app = express();
+const logger = winston.createLogger({
+  /* ... */
+});
 
-@app.errorhandler(400)
-def bad_request(error):
-    return jsonify({"error": "Bad request"}), 400
+// ✅ Global exception handler (Express example)
 
-@app.errorhandler(401)
-def unauthorized(error):
-    return jsonify({"error": "Authentication required"}), 401
+// 404 handler
+app.use((req: Request, res: Response) => {
+  res.status(404).json({ error: "Resource not found" });
+});
 
-@app.errorhandler(403)
-def forbidden(error):
-    return jsonify({"error": "Access denied"}), 403
+// Global error handler (must have 4 params)
+app.use((err: Error, req: Request, res: Response, _next: NextFunction) => {
+  if (err.name === "UnauthorizedError") {
+    return res.status(401).json({ error: "Authentication required" });
+  }
 
-@app.errorhandler(404)
-def not_found(error):
-    return jsonify({"error": "Resource not found"}), 404
+  // Log full details internally
+  logger.error(`Unhandled error: ${err.message}`, { stack: err.stack });
 
-@app.errorhandler(500)
-def internal_error(error):
-    logger.error(f"Internal error: {error}", exc_info=True)
-    return jsonify({"error": "An error occurred. Please try again."}), 500
+  // Alert security team for unhandled exceptions
+  alertSecurityTeam(err.message);
 
-@app.errorhandler(Exception)
-def unhandled_exception(error):
-    logger.critical(f"UNHANDLED EXCEPTION: {error}", exc_info=True)
-    # Alert security team for unhandled exceptions
-    alert_security_team(str(error))
-    return jsonify({"error": "An unexpected error occurred"}), 500
+  // Return generic message to user
+  res.status(500).json({ error: "An unexpected error occurred" });
+});
 ```
 
 ### 2. Rate Limiting & Resource Quotas
 
-```python
-# ✅ Prevent resource exhaustion
-from flask_limiter import Limiter
+```typescript
+import rateLimit from "express-rate-limit";
+import multer from "multer";
+import { Sequelize } from "sequelize";
 
-limiter = Limiter(app, key_func=get_remote_address)
+// ✅ Prevent resource exhaustion
 
-# API rate limits
-@app.route('/api/search')
-@limiter.limit("30/minute")  # Max 30 searches per minute
-def search():
-    pass
+// API rate limits
+const searchLimiter = rateLimit({ windowMs: 60_000, max: 30 });
+app.get("/api/search", searchLimiter, searchHandler);
 
-@app.route('/api/upload')
-@limiter.limit("5/minute")  # Max 5 uploads per minute
-def upload():
-    pass
+const uploadLimiter = rateLimit({ windowMs: 60_000, max: 5 });
+const upload = multer({ limits: { fileSize: 16 * 1024 * 1024 } }); // 16MB max
+app.post("/api/upload", uploadLimiter, upload.single("file"), uploadHandler);
 
-# File size limit
-app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max
-
-# Connection pool limits
-from sqlalchemy import create_engine
-engine = create_engine(
-    DATABASE_URL,
-    pool_size=20,        # Max 20 connections
-    max_overflow=5,      # Allow 5 extra temporarily
-    pool_timeout=30,     # Wait max 30s for a connection
-    pool_recycle=1800    # Recycle connections every 30min
-)
+// Connection pool limits
+const sequelize = new Sequelize(DATABASE_URL, {
+  pool: {
+    max: 20, // Max 20 connections
+    min: 5, // Min 5 connections
+    acquire: 30000, // Wait max 30s for a connection
+    idle: 10000, // Remove idle connections after 10s
+  },
+});
 ```
 
 ### 3. Atomic Transactions
 
-```python
-# ✅ Proper transaction handling
-from sqlalchemy import create_engine
-from contextlib import contextmanager
+```typescript
+import { Sequelize, Transaction } from "sequelize";
 
-@contextmanager
-def atomic_transaction(session):
-    try:
-        yield session
-        session.commit()
-    except Exception:
-        session.rollback()  # Undo EVERYTHING on any error
-        raise
-    finally:
-        session.close()
+const sequelize = new Sequelize(/* ... */);
 
-# Usage:
-def transfer_money(sender_id, receiver_id, amount):
-    with atomic_transaction(db.session) as session:
-        sender = session.query(Account).with_for_update().get(sender_id)
-        receiver = session.query(Account).with_for_update().get(receiver_id)
+// ✅ Proper transaction handling
+async function transferMoney(
+  senderId: number,
+  receiverId: number,
+  amount: number,
+): Promise<void> {
+  const transaction = await sequelize.transaction({
+    isolationLevel: Transaction.ISOLATION_LEVELS.SERIALIZABLE,
+  });
 
-        if sender.balance < amount:
-            raise InsufficientFundsError("Not enough balance")
+  try {
+    const sender = await Account.findByPk(senderId, {
+      lock: true,
+      transaction,
+    });
+    const receiver = await Account.findByPk(receiverId, {
+      lock: true,
+      transaction,
+    });
 
-        sender.balance -= amount
-        receiver.balance += amount
+    if (!sender || sender.balance < amount) {
+      throw new Error("Insufficient funds");
+    }
 
-        log_entry = TransactionLog(
-            sender=sender_id, receiver=receiver_id,
-            amount=amount, status='completed'
-        )
-        session.add(log_entry)
-    # Commit happens automatically; rollback on any exception
+    sender.balance -= amount;
+    receiver!.balance += amount;
+    await sender.save({ transaction });
+    await receiver!.save({ transaction });
+
+    await TransactionLog.create(
+      {
+        sender: senderId,
+        receiver: receiverId,
+        amount,
+        status: "completed",
+      },
+      { transaction },
+    );
+
+    await transaction.commit(); // Commit all changes
+  } catch (err) {
+    await transaction.rollback(); // Undo EVERYTHING on any error
+    throw err;
+  }
+}
 ```
 
 ### 4. Input Validation at Every Level
 
-```python
-# ✅ Validate at EVERY boundary
-from pydantic import BaseModel, validator, conint, constr
+```typescript
+import Joi from "joi";
 
-class TransferRequest(BaseModel):
-    sender_id: conint(gt=0)          # Positive integer only
-    receiver_id: conint(gt=0)        # Positive integer only
-    amount: float                     # Must be a number
-    currency: constr(regex='^[A-Z]{3}$')  # 3-letter currency code
+// ✅ Validate at EVERY boundary
+const transferSchema = Joi.object({
+  senderId: Joi.number().integer().positive().required(),
+  receiverId: Joi.number().integer().positive().required(),
+  amount: Joi.number().positive().max(1_000_000).precision(2).required(),
+  currency: Joi.string()
+    .pattern(/^[A-Z]{3}$/)
+    .required(),
+}).custom((value, helpers) => {
+  if (value.senderId === value.receiverId) {
+    return helpers.error("any.invalid", {
+      message: "Cannot transfer to yourself",
+    });
+  }
+  return value;
+});
 
-    @validator('amount')
-    def amount_must_be_positive(cls, v):
-        if v <= 0:
-            raise ValueError('Amount must be positive')
-        if v > 1_000_000:
-            raise ValueError('Amount exceeds maximum limit')
-        return round(v, 2)  # Round to 2 decimal places
+app.post("/api/transfer", async (req: Request, res: Response) => {
+  const { error, value } = transferSchema.validate(req.body);
+  if (error) {
+    return res.status(400).json({ errors: error.details });
+  }
 
-    @validator('sender_id')
-    def sender_not_receiver(cls, v, values):
-        if 'receiver_id' in values and v == values['receiver_id']:
-            raise ValueError('Cannot transfer to yourself')
-        return v
-
-# Usage:
-@app.route('/api/transfer', methods=['POST'])
-def transfer():
-    try:
-        req = TransferRequest(**request.get_json())
-    except ValidationError as e:
-        return jsonify({"errors": e.errors()}), 400
-
-    # Now we know all inputs are valid and safe to use
-    return execute_transfer(req.sender_id, req.receiver_id, req.amount)
+  // Now we know all inputs are valid and safe to use
+  await executeTransfer(value.senderId, value.receiverId, value.amount);
+  res.json({ success: true });
+});
 ```
 
 ### Prevention Summary Checklist

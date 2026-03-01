@@ -186,66 +186,82 @@ The problem isn't the REQUEST, it's the SCALE and INTENT.
 
 ### ❌ Vulnerable: No Bot Protection on Purchase Flow
 
-```python
-# ❌ VULNERABLE – No bot detection or flow protection
-@app.route('/api/products/<int:id>/purchase', methods=['POST'])
-@jwt_required()
-def purchase_product(id):
-    product = Product.query.get(id)
+```typescript
+// ❌ VULNERABLE – No bot detection or flow protection
+app.post(
+  "/api/products/:id/purchase",
+  authenticate,
+  async (req: Request, res: Response) => {
+    const product = await Product.findById(req.params.id);
+    if (!product || product.stock <= 0) {
+      return res.status(400).json({ error: "Out of stock" });
+    }
 
-    if product.stock <= 0:
-        return jsonify({"error": "Out of stock"}), 400
+    // ⚠️ No bot detection, no purchase limits
+    // A bot can call this endpoint 10,000 times/second
+    const order = await Order.create({
+      product: product.id,
+      user: req.user.id,
+    });
+    product.stock -= 1;
+    await product.save();
 
-    # ⚠️ No bot detection, no purchase limits
-    # A bot can call this endpoint 10,000 times/second
-    order = Order.create(product=product, user=get_current_user())
-    product.stock -= 1
-    db.session.commit()
-
-    return jsonify({"order_id": order.id}), 201
+    res.status(201).json({ orderId: order.id });
+  },
+);
 ```
 
 ### ✅ Secure: Multi-Layered Bot Protection
 
-```python
-from flask_limiter import Limiter
-import time
+```typescript
+import rateLimit from "express-rate-limit";
 
-# ✅ SECURE – Multi-layered protection
-@app.route('/api/products/<int:id>/purchase', methods=['POST'])
-@jwt_required()
-@limiter.limit("5 per minute")          # ✅ Rate limit
-@require_captcha_for_limited_items       # ✅ CAPTCHA for high-demand items
-def purchase_product(id):
-    user = get_current_user()
-    product = Product.query.get(id)
+const purchaseLimiter = rateLimit({ windowMs: 60_000, max: 5 }); // ✅ 5/min
 
-    if product.stock <= 0:
-        return jsonify({"error": "Out of stock"}), 400
+// ✅ SECURE – Multi-layered protection
+app.post(
+  "/api/products/:id/purchase",
+  authenticate,
+  purchaseLimiter, // ✅ Rate limit
+  requireCaptchaForLimitedItems, // ✅ CAPTCHA for high-demand items
+  async (req: Request, res: Response) => {
+    const user = req.user;
+    const product = await Product.findById(req.params.id);
 
-    # ✅ Per-user purchase limit for limited items
-    existing_orders = Order.query.filter_by(
-        user_id=user.id, product_id=id
-    ).count()
-    if existing_orders >= 2:  # Max 2 per customer
-        return jsonify({"error": "Purchase limit reached"}), 429
+    if (!product || product.stock <= 0) {
+      return res.status(400).json({ error: "Out of stock" });
+    }
 
-    # ✅ Detect non-human behavior
-    cart_time = cache.get(f"cart_added:{user.id}:{id}")
-    if cart_time and (time.time() - cart_time) < 1:
-        # Added to cart and purchased in < 1 second = suspicious
-        flag_user_for_review(user.id)
-        return jsonify({"error": "Please slow down"}), 429
+    // ✅ Per-user purchase limit for limited items
+    const existingOrders = await Order.countDocuments({
+      userId: user.id,
+      productId: product.id,
+    });
+    if (existingOrders >= 2) {
+      // Max 2 per customer
+      return res.status(429).json({ error: "Purchase limit reached" });
+    }
 
-    # ✅ Device fingerprint validation
-    if not validate_device_fingerprint(request):
-        return jsonify({"error": "Suspicious activity detected"}), 403
+    // ✅ Detect non-human behavior
+    const cartTime = await redis.get(`cart_added:${user.id}:${product.id}`);
+    if (cartTime && Date.now() - Number(cartTime) < 1000) {
+      // Added to cart and purchased in < 1 second = suspicious
+      await flagUserForReview(user.id);
+      return res.status(429).json({ error: "Please slow down" });
+    }
 
-    order = Order.create(product=product, user=user)
-    product.stock -= 1
-    db.session.commit()
+    // ✅ Device fingerprint validation
+    if (!validateDeviceFingerprint(req)) {
+      return res.status(403).json({ error: "Suspicious activity detected" });
+    }
 
-    return jsonify({"order_id": order.id}), 201
+    const order = await Order.create({ product: product.id, user: user.id });
+    product.stock -= 1;
+    await product.save();
+
+    res.status(201).json({ orderId: order.id });
+  },
+);
 ```
 
 ### ❌ Vulnerable: No Referral Abuse Protection
@@ -332,24 +348,22 @@ app.post(
 
 **Attack:** Bots buy all limited-stock consoles on release day.
 
-```python
-# Attacker's bot script
-import requests
-from concurrent.futures import ThreadPoolExecutor
+```javascript
+const axios = require("axios");
 
-def purchase(session_id, product_id):
-    return requests.post(
-        f"https://store.target.com/api/products/{product_id}/purchase",
-        headers={"Authorization": f"Bearer {session_id}"},
-        json={"quantity": 1, "payment": "saved_card_1"}
-    )
+async function purchase(sessionId, productId) {
+  return axios.post(
+    `https://store.target.com/api/products/${productId}/purchase`,
+    { quantity: 1, payment: "saved_card_1" },
+    { headers: { Authorization: `Bearer ${sessionId}` } },
+  );
+}
 
-# 100 pre-authenticated sessions across different IPs (via proxies)
-sessions = load_pre_authenticated_sessions()
+// 100 pre-authenticated sessions across different IPs (via proxies)
+const sessions = loadPreAuthenticatedSessions();
 
-with ThreadPoolExecutor(max_workers=100) as executor:
-    futures = [executor.submit(purchase, s, "PS5_LIMITED") for s in sessions]
-    # All 1,000 units purchased in < 5 seconds
+await Promise.all(sessions.map((s) => purchase(s, "PS5_LIMITED")));
+// All 1,000 units purchased in < 5 seconds
 ```
 
 **Impact:** 0 real customers served. Resale at 3× markup.
@@ -373,22 +387,22 @@ Day 6:  Book 1 seat at discounted fare → Saved $200+
 
 **Attack:** Script automates registration → each fake account adds $10 to attacker's wallet.
 
-```python
-import requests
-import string
-import random
+```javascript
+const axios = require("axios");
 
-def create_fake_account(referral_code):
-    fake_email = ''.join(random.choices(string.ascii_lowercase, k=10)) + "@tempmail.com"
-    requests.post("https://api.rideshare.com/register", json={
-        "email": fake_email,
-        "password": "Test123!",
-        "referral_code": referral_code
-    })
+async function createFakeAccount(referralCode) {
+  const fakeEmail = Math.random().toString(36).slice(2, 12) + "@tempmail.com";
+  await axios.post("https://api.rideshare.com/register", {
+    email: fakeEmail,
+    password: "Test123!",
+    referral_code: referralCode,
+  });
+}
 
-# Create 10,000 fake accounts → $100,000 in referral credits
-for _ in range(10000):
-    create_fake_account("ATTACKER_REF_CODE")
+// Create 10,000 fake accounts → $100,000 in referral credits
+for (let i = 0; i < 10000; i++) {
+  await createFakeAccount("ATTACKER_REF_CODE");
+}
 ```
 
 ---
@@ -413,29 +427,32 @@ Examine the application for:
 
 #### Step 2: Test Automation Resistance
 
-```python
-# Try to automate the flow and check for anti-bot measures
-import requests
-import time
+```javascript
+const axios = require("axios");
 
-results = []
-for i in range(100):
-    start = time.time()
-    resp = requests.post("https://api.target.com/api/purchase",
-                          json={"product_id": "PROMO_ITEM"},
-                          headers={"Authorization": f"Bearer {token}"})
-    elapsed = time.time() - start
-    results.append({
-        "attempt": i,
-        "status": resp.status_code,
-        "time": elapsed
-    })
+const results = [];
+for (let i = 0; i < 100; i++) {
+  const start = Date.now();
+  const resp = await axios
+    .post(
+      "https://api.target.com/api/purchase",
+      { product_id: "PROMO_ITEM" },
+      { headers: { Authorization: `Bearer ${token}` } },
+    )
+    .catch((e) => e.response);
+  const elapsed = (Date.now() - start) / 1000;
+  results.push({
+    attempt: i,
+    status: resp?.status,
+    time: elapsed,
+  });
+}
 
-# Check patterns:
-# - Does rate limiting kick in?
-# - Are responses delayed (throttling)?
-# - Does CAPTCHA appear?
-# - Is the same device/IP blocked?
+// Check patterns:
+// - Does rate limiting kick in?
+// - Are responses delayed (throttling)?
+// - Does CAPTCHA appear?
+// - Is the same device/IP blocked?
 ```
 
 #### Step 3: Test Business Logic Limits

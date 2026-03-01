@@ -166,40 +166,44 @@ GET /api/documents/download?file_id=doc_790    ← Another user's document
 
 ## Vulnerable vs Secure Code
 
-### ❌ Vulnerable Code (Python Flask)
+### ❌ Vulnerable Code (Node.js/Express)
 
-```python
-# ❌ VULNERABLE – No authorization check on object ownership
-@app.route('/api/orders/<int:order_id>', methods=['GET'])
-@jwt_required()
-def get_order(order_id):
-    # Only checks if user is authenticated, NOT if they own this order
-    order = Order.query.get(order_id)
-    if not order:
-        return jsonify({"error": "Order not found"}), 404
+```typescript
+// ❌ VULNERABLE – No authorization check on object ownership
+app.get(
+  "/api/orders/:orderId",
+  authenticate,
+  async (req: Request, res: Response) => {
+    const order = await Order.findById(req.params.orderId);
+    if (!order) return res.status(404).json({ error: "Order not found" });
 
-    # ⚠️ Returns order data without checking if it belongs to the current user
-    return jsonify(order.to_dict()), 200
+    // ⚠️ Returns order data without checking if it belongs to the current user
+    res.json(order);
+  },
+);
 ```
 
-### ✅ Secure Code (Python Flask)
+### ✅ Secure Code (Node.js/Express)
 
-```python
-# ✅ SECURE – Validates object ownership before returning data
-@app.route('/api/orders/<int:order_id>', methods=['GET'])
-@jwt_required()
-def get_order(order_id):
-    current_user_id = get_jwt_identity()  # Extract user from JWT
+```typescript
+// ✅ SECURE – Validates object ownership before returning data
+app.get(
+  "/api/orders/:orderId",
+  authenticate,
+  async (req: Request, res: Response) => {
+    const currentUserId = req.user.id; // Extracted from JWT by authenticate middleware
 
-    order = Order.query.get(order_id)
-    if not order:
-        return jsonify({"error": "Order not found"}), 404
+    const order = await Order.findById(req.params.orderId);
+    if (!order) return res.status(404).json({ error: "Order not found" });
 
-    # ✅ Authorization check: Does this order belong to the current user?
-    if order.user_id != current_user_id:
-        return jsonify({"error": "Forbidden"}), 403
+    // ✅ Authorization check: Does this order belong to the current user?
+    if (order.userId.toString() !== currentUserId) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
 
-    return jsonify(order.to_dict()), 200
+    res.json(order);
+  },
+);
 ```
 
 ### ❌ Vulnerable Code (Node.js Express)
@@ -293,17 +297,20 @@ Authorization: Bearer <valid_token>
 
 **Attack:** The attacker discovers shop names via another endpoint and iterates:
 
-```python
-import requests
+```javascript
+const axios = require("axios");
 
-shop_names = get_all_shop_names()  # From /api/shops endpoint
-for shop in shop_names:
-    resp = requests.get(
-        f"https://api.example.com/shops/{shop}/revenue_data.json",
-        headers={"Authorization": f"Bearer {token}"}
-    )
-    if resp.status_code == 200:
-        print(f"[LEAK] {shop}: {resp.json()}")
+const shopNames = await getAllShopNames(); // From /api/shops endpoint
+for (const shop of shopNames) {
+  const resp = await axios
+    .get(`https://api.example.com/shops/${shop}/revenue_data.json`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+    .catch((e) => e.response);
+  if (resp?.status === 200) {
+    console.log(`[LEAK] ${shop}:`, resp.data);
+  }
+}
 ```
 
 **Impact:** Revenue data of thousands of shops exposed.
@@ -429,20 +436,25 @@ Nested:      /api/users/1/orders/2
 
 #### Step 7: Automated ID Enumeration
 
-```python
-import requests
+```javascript
+const axios = require("axios");
 
-base_url = "https://api.target.com/api/orders"
-token = "Bearer <attacker_jwt>"
-headers = {"Authorization": token}
+const baseUrl = "https://api.target.com/api/orders";
+const headers = { Authorization: "Bearer <attacker_jwt>" };
 
-for order_id in range(1, 10000):
-    resp = requests.get(f"{base_url}/{order_id}", headers=headers)
-    if resp.status_code == 200:
-        data = resp.json()
-        if data.get('user_id') != attacker_user_id:
-            print(f"[BOLA] Order {order_id} belongs to user {data['user_id']}")
-            print(f"  Data: {data}")
+for (let orderId = 1; orderId < 10000; orderId++) {
+  try {
+    const resp = await axios.get(`${baseUrl}/${orderId}`, { headers });
+    if (resp.data.user_id !== attackerUserId) {
+      console.log(
+        `[BOLA] Order ${orderId} belongs to user ${resp.data.user_id}`,
+      );
+      console.log("  Data:", resp.data);
+    }
+  } catch (e) {
+    /* 403/404 expected */
+  }
+}
 ```
 
 ### 📋 BOLA Testing Checklist
@@ -544,51 +556,55 @@ done
 
 ### 🏗️ Architecture Pattern: Authorization Middleware
 
-```python
-# Python Flask – Centralized Authorization Decorator
-from functools import wraps
-from flask import abort, request
-from flask_jwt_extended import get_jwt_identity
+```typescript
+// Node.js/Express – Centralized Authorization Middleware
+import { Request, Response, NextFunction } from "express";
+import mongoose from "mongoose";
 
-def authorize_resource(model, id_param='id'):
-    """Decorator that checks if the current user owns the requested resource."""
-    def decorator(f):
-        @wraps(f)
-        def decorated_function(*args, **kwargs):
-            resource_id = kwargs.get(id_param)
-            current_user_id = get_jwt_identity()
+/**
+ * Middleware factory that checks if the current user owns the requested resource.
+ * @param Model - Mongoose model for the resource
+ * @param idParam - URL parameter name for the resource ID (default: 'id')
+ */
+function authorizeResource(Model: mongoose.Model<any>, idParam: string = "id") {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    const resourceId = req.params[idParam];
+    const currentUserId = req.user.id; // From JWT middleware
 
-            resource = model.query.get(resource_id)
-            if not resource:
-                abort(404)
+    const resource = await Model.findById(resourceId);
+    if (!resource) return res.status(404).json({ error: "Not found" });
 
-            if resource.user_id != current_user_id:
-                abort(403)  # ✅ Denied: Doesn't own this resource
+    if (resource.userId.toString() !== currentUserId) {
+      return res.status(403).json({ error: "Forbidden" }); // ✅ Denied
+    }
 
-            return f(*args, **kwargs)
-        return decorated_function
-    return decorator
+    req.resource = resource; // Attach resource for downstream use
+    next();
+  };
+}
 
-# Usage – Clean and consistent
-@app.route('/api/orders/<int:id>')
-@jwt_required()
-@authorize_resource(Order, 'id')
-def get_order(id):
-    order = Order.query.get(id)
-    return jsonify(order.to_dict())
+// Usage – Clean and consistent
+app.get(
+  "/api/orders/:id",
+  authenticate,
+  authorizeResource(Order, "id"),
+  async (req: Request, res: Response) => {
+    res.json(req.resource); // ✅ Already verified ownership
+  },
+);
 ```
 
 ### 🔑 Use UUIDs Instead of Sequential IDs
 
-```python
-import uuid
+```typescript
+import { v4 as uuidv4 } from "uuid";
 
-# ❌ Sequential – Easily guessable
-# user_id = 1, 2, 3, 4, ...
+// ❌ Sequential – Easily guessable
+// userId = 1, 2, 3, 4, ...
 
-# ✅ UUID v4 – Practically unguessable
-user_id = str(uuid.uuid4())
-# → "550e8400-e29b-41d4-a716-446655440000"
+// ✅ UUID v4 – Practically unguessable
+const userId: string = uuidv4();
+// → "550e8400-e29b-41d4-a716-446655440000"
 ```
 
 > ⚠️ **Important:** UUIDs are **NOT** a substitute for authorization. They make enumeration harder but don't prevent access if an attacker obtains a valid UUID.

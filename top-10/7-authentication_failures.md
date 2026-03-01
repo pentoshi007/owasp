@@ -178,19 +178,25 @@ SESSION EXPIRY ISSUES:
 
 ### Type 1: Credential Stuffing / Brute Force
 
-```python
-# Attacker's script (automated login attempts):
-import requests
+```typescript
+import axios from "axios";
+import fs from "fs";
 
-with open('breached_credentials.txt') as f:
-    for line in f:
-        username, password = line.strip().split(':')
-        response = requests.post('https://target.com/login',
-            data={'username': username, 'password': password})
-        if 'Welcome' in response.text:
-            print(f'SUCCESS: {username}:{password}')
+// Attacker's script (automated login attempts):
+const lines = fs.readFileSync("breached_credentials.txt", "utf-8").split("\n");
 
-# Without rate limiting or lockout, this works instantly!
+for (const line of lines) {
+  const [username, password] = line.trim().split(":");
+  const response = await axios.post("https://target.com/login", {
+    username,
+    password,
+  });
+  if (response.data.includes("Welcome")) {
+    console.log(`SUCCESS: ${username}:${password}`);
+  }
+}
+
+// Without rate limiting or lockout, this works instantly!
 ```
 
 ### Type 2: Weak Password Policies
@@ -358,111 +364,143 @@ PHASE 5: ACCOUNT ENUMERATION
 
 ### 1. Multi-Factor Authentication
 
-```python
-# ✅ TOTP-based MFA (using pyotp)
-import pyotp
+```typescript
+import { authenticator } from "otplib";
+import QRCode from "qrcode";
 
-# Generate secret for user (store securely)
-secret = pyotp.random_base32()
+// ✅ TOTP-based MFA (using otplib)
+// Generate secret for user (store securely)
+const secret = authenticator.generateSecret();
 
-# Generate QR code URI for authenticator app
-uri = pyotp.totp.TOTP(secret).provisioning_uri(
-    name='user@example.com',
-    issuer_name='MyApp'
-)
+// Generate QR code URI for authenticator app
+const otpauthUrl = authenticator.keyuri("user@example.com", "MyApp", secret);
+const qrCodeDataUrl = await QRCode.toDataURL(otpauthUrl);
 
-# Verify TOTP code
-totp = pyotp.TOTP(secret)
-if totp.verify(user_provided_code, valid_window=1):
-    print("MFA verified!")
-else:
-    print("Invalid MFA code")
+// Verify TOTP code
+const isValid = authenticator.check(userProvidedCode, secret);
+if (isValid) {
+  console.log("MFA verified!");
+} else {
+  console.log("Invalid MFA code");
+}
 ```
 
 ### 2. Breached Password Detection
 
-```python
-# ✅ Check password against known breaches (k-Anonymity API)
-import hashlib
-import requests
+```typescript
+import crypto from "crypto";
+import axios from "axios";
 
-def is_password_breached(password):
-    sha1 = hashlib.sha1(password.encode()).hexdigest().upper()
-    prefix, suffix = sha1[:5], sha1[5:]
+// ✅ Check password against known breaches (k-Anonymity API)
+async function isPasswordBreached(
+  password: string,
+): Promise<{ breached: boolean; count: number }> {
+  const sha1 = crypto
+    .createHash("sha1")
+    .update(password)
+    .digest("hex")
+    .toUpperCase();
+  const prefix = sha1.slice(0, 5);
+  const suffix = sha1.slice(5);
 
-    # k-Anonymity: only send first 5 chars (privacy-safe)
-    response = requests.get(f'https://api.pwnedpasswords.com/range/{prefix}')
+  // k-Anonymity: only send first 5 chars (privacy-safe)
+  const response = await axios.get(
+    `https://api.pwnedpasswords.com/range/${prefix}`,
+  );
 
-    for line in response.text.splitlines():
-        hash_suffix, count = line.split(':')
-        if hash_suffix == suffix:
-            return True, int(count)  # Password found in breaches!
+  for (const line of response.data.split("\n")) {
+    const [hashSuffix, count] = line.trim().split(":");
+    if (hashSuffix === suffix) {
+      return { breached: true, count: parseInt(count, 10) };
+    }
+  }
 
-    return False, 0
+  return { breached: false, count: 0 };
+}
 
-# Usage:
-breached, count = is_password_breached("Password123!")
-if breached:
-    print(f"This password appeared in {count} breaches. Choose another!")
+// Usage:
+const { breached, count } = await isPasswordBreached("Password123!");
+if (breached) {
+  console.log(`This password appeared in ${count} breaches. Choose another!`);
+}
 ```
 
 ### 3. Secure Session Management
 
-```python
-# ✅ Secure session configuration (Flask example)
-from flask import Flask, session
-from datetime import timedelta
+```typescript
+import express from "express";
+import session from "express-session";
 
-app = Flask(__name__)
-app.config.update(
-    SECRET_KEY=os.environ['SECRET_KEY'],
-    SESSION_COOKIE_SECURE=True,      # HTTPS only
-    SESSION_COOKIE_HTTPONLY=True,     # No JavaScript access
-    SESSION_COOKIE_SAMESITE='Strict', # CSRF protection
-    PERMANENT_SESSION_LIFETIME=timedelta(minutes=30),  # Timeout
-)
+// ✅ Secure session configuration (Express example)
+const app = express();
+app.use(
+  session({
+    secret: process.env.SECRET_KEY!,
+    resave: false,
+    saveUninitialized: false,
+    cookie: {
+      secure: true, // HTTPS only
+      httpOnly: true, // No JavaScript access
+      sameSite: "strict", // CSRF protection
+      maxAge: 30 * 60 * 1000, // 30 minutes timeout
+    },
+  }),
+);
 
-@app.route('/login', methods=['POST'])
-def login():
-    if authenticate(request.form['username'], request.form['password']):
-        session.regenerate()  # NEW session ID after login!
-        session['user_id'] = user.id
-        session.permanent = True
-        return redirect('/dashboard')
+app.post("/login", async (req, res) => {
+  if (await authenticate(req.body.username, req.body.password)) {
+    req.session.regenerate((err) => {
+      // NEW session ID after login!
+      if (err) return res.status(500).json({ error: "Session error" });
+      req.session.userId = user.id;
+      res.redirect("/dashboard");
+    });
+  }
+});
 
-@app.route('/logout')
-def logout():
-    session.clear()  # Destroy session completely
-    return redirect('/login')
+app.get("/logout", (req, res) => {
+  req.session.destroy(() => {
+    // Destroy session completely
+    res.redirect("/login");
+  });
+});
 ```
 
 ### 4. Rate Limiting & Account Lockout
 
-```python
-# ✅ Progressive delay + temporary lockout
-from flask_limiter import Limiter
+```typescript
+import rateLimit from "express-rate-limit";
 
-limiter = Limiter(app, key_func=get_remote_address)
+// ✅ Progressive delay + temporary lockout
+const loginLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 10, // Max 10 attempts per minute
+  message: { error: "Too many login attempts. Please try again later." },
+});
 
-@app.route('/login', methods=['POST'])
-@limiter.limit("10/minute")  # Max 10 attempts per minute
-def login():
-    user = User.query.filter_by(username=request.form['username']).first()
+app.post("/login", loginLimiter, async (req: Request, res: Response) => {
+  const user = await User.findOne({ where: { username: req.body.username } });
 
-    if user and user.is_locked():
-        return jsonify({"error": "Account temporarily locked. Try again in 15 minutes."}), 429
+  if (user && user.isLocked()) {
+    return res
+      .status(429)
+      .json({ error: "Account temporarily locked. Try again in 15 minutes." });
+  }
 
-    if user and user.check_password(request.form['password']):
-        user.reset_failed_attempts()
-        # ... successful login
-    else:
-        if user:
-            user.increment_failed_attempts()
-            if user.failed_attempts >= 5:
-                user.lock_account(minutes=15)
-
-        # SAME response regardless of user existence
-        return jsonify({"error": "Invalid username or password"}), 401
+  if (user && (await user.checkPassword(req.body.password))) {
+    await user.resetFailedAttempts();
+    // ... successful login
+  } else {
+    if (user) {
+      await user.incrementFailedAttempts();
+      if (user.failedAttempts >= 5) {
+        await user.lockAccount(15); // Lock for 15 minutes
+      }
+    }
+    // SAME response regardless of user existence
+    return res.status(401).json({ error: "Invalid username or password" });
+  }
+});
 ```
 
 ### Prevention Summary Checklist

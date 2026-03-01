@@ -429,147 +429,180 @@ PHASE 4: TESTING ADDITIONAL CONTROLS
 
 ### 1. Server-Side Authorization (MANDATORY)
 
-```python
-# ✅ CORRECT: Server-side authorization check
-@app.route('/api/user/<int:user_id>/profile')
-@login_required
-def get_profile(user_id):
-    # Check if the logged-in user owns this profile
-    if current_user.id != user_id and not current_user.is_admin:
-        abort(403)  # Forbidden
+```typescript
+// ✅ CORRECT: Server-side authorization check
+app.get(
+  "/api/user/:userId/profile",
+  authenticate,
+  async (req: Request, res: Response) => {
+    const userId = parseInt(req.params.userId);
+    const currentUser = req.user!; // Set by authenticate middleware
 
-    profile = User.query.get_or_404(user_id)
-    return jsonify(profile.to_dict())
+    // Check if the logged-in user owns this profile
+    if (currentUser.id !== userId && !currentUser.isAdmin) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    const profile = await User.findByPk(userId);
+    if (!profile) return res.status(404).json({ error: "Not found" });
+    return res.json(profile);
+  },
+);
 ```
 
 ### 2. Deny by Default
 
-```python
-# ✅ CORRECT: Deny by default — explicitly allow
-@app.before_request
-def check_authorization():
-    # Public endpoints that don't need auth
-    public_endpoints = ['/login', '/signup', '/public']
+```typescript
+// ✅ CORRECT: Deny by default — explicitly allow
+const publicEndpoints = ["/login", "/signup", "/public"];
 
-    if request.path not in public_endpoints:
-        if not current_user.is_authenticated:
-            abort(401)  # Unauthorized
-        if not has_permission(current_user, request.path):
-            abort(403)  # Forbidden
+app.use((req: Request, res: Response, next: NextFunction) => {
+  if (publicEndpoints.includes(req.path)) {
+    return next(); // Public — no auth needed
+  }
+
+  if (!req.user) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+  if (!hasPermission(req.user, req.path)) {
+    return res.status(403).json({ error: "Forbidden" });
+  }
+  next();
+});
 ```
 
 ### 3. Enforce Record Ownership
 
-```python
-# ✅ CORRECT: Filter by user ownership in database queries
-def get_user_orders(user_id):
-    # Always include the user_id in the WHERE clause
-    orders = Order.query.filter_by(
-        user_id=current_user.id  # Use session user, NOT request parameter
-    ).all()
-    return orders
+```typescript
+// ✅ CORRECT: Filter by user ownership in database queries
+async function getUserOrders(req: Request): Promise<Order[]> {
+  // Always include the user_id in the WHERE clause
+  const orders = await Order.findAll({
+    where: { userId: req.user!.id }, // Use session user, NOT request parameter
+  });
+  return orders;
+}
 ```
 
 ### 4. Centralized Access Control
 
-```python
-# ✅ CORRECT: Reusable authorization decorator
-from functools import wraps
+```typescript
+// ✅ CORRECT: Reusable authorization middleware
+function requireRole(...roles: string[]) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (!req.user) {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+    if (!roles.includes(req.user.role)) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    next();
+  };
+}
 
-def require_role(*roles):
-    def decorator(f):
-        @wraps(f)
-        def decorated_function(*args, **kwargs):
-            if not current_user.is_authenticated:
-                abort(401)
-            if current_user.role not in roles:
-                abort(403)
-            return f(*args, **kwargs)
-        return decorated_function
-    return decorator
-
-# Usage:
-@app.route('/admin/dashboard')
-@require_role('admin', 'superadmin')
-def admin_dashboard():
-    return render_template('admin.html')
+// Usage:
+app.get(
+  "/admin/dashboard",
+  authenticate,
+  requireRole("admin", "superadmin"),
+  (req, res) => {
+    res.render("admin");
+  },
+);
 ```
 
 ### 5. Proper JWT Implementation
 
-```python
-# ✅ CORRECT: Validate JWT properly
-import jwt
+```typescript
+import jwt from "jsonwebtoken";
 
-def verify_token(token):
-    try:
-        # ALWAYS specify allowed algorithms (prevent "none" attack)
-        payload = jwt.decode(
-            token,
-            SECRET_KEY,
-            algorithms=["HS256"],  # Explicit algorithm whitelist
-            options={"require": ["exp", "sub"]}  # Required claims
-        )
-        return payload
-    except jwt.ExpiredSignatureError:
-        abort(401, "Token expired")
-    except jwt.InvalidTokenError:
-        abort(401, "Invalid token")
+// ✅ CORRECT: Validate JWT properly
+function verifyToken(token: string): jwt.JwtPayload {
+  try {
+    // ALWAYS specify allowed algorithms (prevent "none" attack)
+    const payload = jwt.verify(token, SECRET_KEY, {
+      algorithms: ["HS256"], // Explicit algorithm whitelist
+      complete: false,
+    }) as jwt.JwtPayload;
+
+    // Manually require specific claims
+    if (!payload.exp || !payload.sub) {
+      throw new Error("Missing required claims");
+    }
+    return payload;
+  } catch (err) {
+    if (err instanceof jwt.TokenExpiredError) {
+      throw new HttpError(401, "Token expired");
+    }
+    throw new HttpError(401, "Invalid token");
+  }
+}
 ```
 
 ### 6. CORS Configuration
 
-```python
-# ✅ CORRECT: Restrictive CORS policy
-from flask_cors import CORS
+```typescript
+import cors from "cors";
 
-CORS(app, resources={
-    r"/api/*": {
-        "origins": ["https://myapp.example.com"],  # Specific origins only
-        "methods": ["GET", "POST"],
-        "allow_headers": ["Content-Type", "Authorization"],
-        "supports_credentials": True
-    }
-})
+// ✅ CORRECT: Restrictive CORS policy
+app.use(
+  "/api",
+  cors({
+    origin: ["https://myapp.example.com"], // Specific origins only
+    methods: ["GET", "POST"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+    credentials: true,
+  }),
+);
 ```
 
 ### 7. Rate Limiting
 
-```python
-# ✅ CORRECT: Rate limit API access
-from flask_limiter import Limiter
+```typescript
+import rateLimit from "express-rate-limit";
 
-limiter = Limiter(app, key_func=get_remote_address)
+// ✅ CORRECT: Rate limit API access
+const apiLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, // 1 hour
+  max: 100, // Limit to 100 requests per hour
+  message: { error: "Too many requests, please try again later." },
+});
 
-@app.route('/api/user/profile')
-@limiter.limit("100/hour")  # Limit to 100 requests per hour
-def user_profile():
-    pass
+app.use("/api", apiLimiter);
 ```
 
 ### 8. Logging & Monitoring
 
-```python
-# ✅ CORRECT: Log access control failures
-import logging
+```typescript
+import winston from "winston";
 
-security_logger = logging.getLogger('security')
+const securityLogger = winston.createLogger({
+  /* ... */
+});
 
-@app.route('/api/resource/<int:resource_id>')
-@login_required
-def get_resource(resource_id):
-    resource = Resource.query.get(resource_id)
+// ✅ CORRECT: Log access control failures
+app.get(
+  "/api/resource/:resourceId",
+  authenticate,
+  async (req: Request, res: Response) => {
+    const resourceId = parseInt(req.params.resourceId);
+    const resource = await Resource.findByPk(resourceId);
 
-    if resource.owner_id != current_user.id:
-        # LOG the failed access attempt
-        security_logger.warning(
-            f"ACCESS DENIED: User {current_user.id} attempted to access "
-            f"resource {resource_id} owned by {resource.owner_id}. "
-            f"IP: {request.remote_addr}"
-        )
-        abort(403)
+    if (!resource) return res.status(404).json({ error: "Not found" });
 
-    return jsonify(resource.to_dict())
+    if (resource.ownerId !== req.user!.id) {
+      // LOG the failed access attempt
+      securityLogger.warn(
+        `ACCESS DENIED: User ${req.user!.id} attempted to access ` +
+          `resource ${resourceId} owned by ${resource.ownerId}. ` +
+          `IP: ${req.ip}`,
+      );
+      return res.status(403).json({ error: "Forbidden" });
+    }
+
+    return res.json(resource);
+  },
+);
 ```
 
 ### Prevention Summary Checklist

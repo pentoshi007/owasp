@@ -532,52 +532,60 @@ $ ufw enable
 
 ### 3. Environment-Specific Configuration
 
-```python
-# ✅ CORRECT: Different configs per environment
-import os
+```typescript
+// ✅ CORRECT: Different configs per environment
+interface AppConfig {
+  secretKey: string;
+  debug: boolean;
+  sessionCookie: { secure: boolean; httpOnly: boolean };
+}
 
-class Config:
-    SECRET_KEY = os.environ.get('SECRET_KEY')  # From env vars, not code!
+const baseConfig = {
+  secretKey: process.env.SECRET_KEY!, // From env vars, not code!
+};
 
-class ProductionConfig(Config):
-    DEBUG = False                    # NEVER True in production
-    TESTING = False
-    SESSION_COOKIE_SECURE = True    # Cookies only over HTTPS
-    SESSION_COOKIE_HTTPONLY = True   # No JS access to cookies
+const productionConfig: AppConfig = {
+  ...baseConfig,
+  debug: false, // NEVER true in production
+  sessionCookie: { secure: true, httpOnly: true },
+};
 
-class DevelopmentConfig(Config):
-    DEBUG = True                    # OK in development only
-    TESTING = True
+const developmentConfig: AppConfig = {
+  ...baseConfig,
+  debug: true, // OK in development only
+  sessionCookie: { secure: false, httpOnly: true },
+};
 
-# Load based on environment
-config = ProductionConfig() if os.environ.get('FLASK_ENV') == 'production' else DevelopmentConfig()
+// Load based on environment
+const config =
+  process.env.NODE_ENV === "production" ? productionConfig : developmentConfig;
 ```
 
 ### 4. Centralized Error Handling
 
-```python
-# ✅ CORRECT: Custom error handlers that hide details
-from flask import Flask, jsonify
-import logging
+```typescript
+import express, { Request, Response, NextFunction } from "express";
+import winston from "winston";
 
-app = Flask(__name__)
-logger = logging.getLogger('app')
+const app = express();
+const logger = winston.createLogger({
+  /* ... */
+});
 
-@app.errorhandler(404)
-def not_found(error):
-    return jsonify({"error": "Resource not found"}), 404
+// ✅ CORRECT: Custom error handlers that hide details
 
-@app.errorhandler(500)
-def internal_error(error):
-    # Log full error details internally
-    logger.error(f"Internal error: {error}", exc_info=True)
-    # Return generic message to user
-    return jsonify({"error": "An internal error occurred"}), 500
+// 404 handler
+app.use((req: Request, res: Response) => {
+  res.status(404).json({ error: "Resource not found" });
+});
 
-@app.errorhandler(Exception)
-def handle_exception(error):
-    logger.error(f"Unhandled exception: {error}", exc_info=True)
-    return jsonify({"error": "Something went wrong"}), 500
+// Global error handler
+app.use((err: Error, req: Request, res: Response, _next: NextFunction) => {
+  // Log full error details internally
+  logger.error(`Internal error: ${err.message}`, { stack: err.stack });
+  // Return generic message to user
+  res.status(500).json({ error: "Something went wrong" });
+});
 ```
 
 ### 5. Cloud Security Configuration

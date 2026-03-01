@@ -217,98 +217,103 @@ POST /api/import
 
 ### ❌ Vulnerable: Unvalidated URL Fetching
 
-```python
-import requests
+```typescript
+import axios from "axios";
 
-# ❌ VULNERABLE – Fetches any URL the user provides
-@app.route('/api/profile/upload_picture', methods=['POST'])
-@jwt_required()
-def upload_picture():
-    picture_url = request.json.get('picture_url')
+// ❌ VULNERABLE – Fetches any URL the user provides
+app.post(
+  "/api/profile/upload_picture",
+  authenticate,
+  async (req: Request, res: Response) => {
+    const { pictureUrl } = req.body;
 
-    # ⚠️ No URL validation at all!
-    # Attacker can provide:
-    #   http://169.254.169.254/... (cloud metadata)
-    #   http://localhost:3306    (internal services)
-    #   file:///etc/passwd      (local files)
-    response = requests.get(picture_url)
+    // ⚠️ No URL validation at all!
+    // Attacker can provide:
+    //   http://169.254.169.254/... (cloud metadata)
+    //   http://localhost:3306    (internal services)
+    //   file:///etc/passwd      (local files)
+    const response = await axios.get(pictureUrl, {
+      responseType: "arraybuffer",
+    });
 
-    save_profile_picture(response.content)
-    return jsonify({"message": "Picture updated"}), 200
+    await saveProfilePicture(response.data);
+    res.json({ message: "Picture updated" });
+  },
+);
 ```
 
 ### ✅ Secure: Validated URL with Allow List
 
-```python
-import requests
-from urllib.parse import urlparse
-import ipaddress
-import socket
+```typescript
+import axios from "axios";
+import { URL } from "url";
+import dns from "dns/promises";
+import ipRangeCheck from "ip-range-check";
 
-# ✅ SECURE – Strict URL validation
-ALLOWED_DOMAINS = ['imgur.com', 'gravatar.com', 'i.imgur.com']
-ALLOWED_SCHEMES = ['https']
-BLOCKED_IP_RANGES = [
-    ipaddress.ip_network('127.0.0.0/8'),       # Localhost
-    ipaddress.ip_network('10.0.0.0/8'),         # Private
-    ipaddress.ip_network('172.16.0.0/12'),      # Private
-    ipaddress.ip_network('192.168.0.0/16'),     # Private
-    ipaddress.ip_network('169.254.0.0/16'),     # Link-local / Cloud metadata
-    ipaddress.ip_network('0.0.0.0/8'),          # Special
-]
+const ALLOWED_DOMAINS = ["imgur.com", "gravatar.com", "i.imgur.com"];
+const BLOCKED_RANGES = [
+  "127.0.0.0/8", // Localhost
+  "10.0.0.0/8", // Private
+  "172.16.0.0/12", // Private
+  "192.168.0.0/16", // Private
+  "169.254.0.0/16", // Link-local / Cloud metadata
+  "0.0.0.0/8", // Special
+];
 
-def validate_url(url):
-    """Validate URL is safe to fetch."""
-    parsed = urlparse(url)
+async function validateUrl(urlStr: string): Promise<boolean> {
+  const parsed = new URL(urlStr);
 
-    # ✅ Check scheme (HTTPS only)
-    if parsed.scheme not in ALLOWED_SCHEMES:
-        raise ValueError(f"Scheme '{parsed.scheme}' not allowed")
+  // ✅ Check scheme (HTTPS only)
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Scheme '${parsed.protocol}' not allowed`);
+  }
 
-    # ✅ Check domain against allow list
-    if parsed.hostname not in ALLOWED_DOMAINS:
-        raise ValueError(f"Domain '{parsed.hostname}' not allowed")
+  // ✅ Check domain against allow list
+  if (!ALLOWED_DOMAINS.includes(parsed.hostname)) {
+    throw new Error(`Domain '${parsed.hostname}' not allowed`);
+  }
 
-    # ✅ Resolve DNS and check IP address
-    try:
-        ip = socket.gethostbyname(parsed.hostname)
-        ip_addr = ipaddress.ip_address(ip)
-        for blocked_range in BLOCKED_IP_RANGES:
-            if ip_addr in blocked_range:
-                raise ValueError(f"IP {ip} is in a blocked range")
-    except socket.gaierror:
-        raise ValueError("Unable to resolve hostname")
+  // ✅ Resolve DNS and check IP address
+  const addresses = await dns.resolve4(parsed.hostname);
+  for (const addr of addresses) {
+    if (ipRangeCheck(addr, BLOCKED_RANGES)) {
+      throw new Error(`IP ${addr} is in a blocked range`);
+    }
+  }
 
-    return True
+  return true;
+}
 
-@app.route('/api/profile/upload_picture', methods=['POST'])
-@jwt_required()
-def upload_picture():
-    picture_url = request.json.get('picture_url')
+app.post(
+  "/api/profile/upload_picture",
+  authenticate,
+  async (req: Request, res: Response) => {
+    const { pictureUrl } = req.body;
 
-    try:
-        validate_url(picture_url)  # ✅ Validate first
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    try {
+      await validateUrl(pictureUrl); // ✅ Validate first
+    } catch (e: any) {
+      return res.status(400).json({ error: e.message });
+    }
 
-    # ✅ Fetch with timeout and size limit
-    response = requests.get(
-        picture_url,
-        timeout=5,                    # ✅ Timeout
-        allow_redirects=False,        # ✅ No redirects
-        stream=True
-    )
+    // ✅ Fetch with timeout and size limit
+    const response = await axios.get(pictureUrl, {
+      timeout: 5000, // ✅ Timeout
+      maxRedirects: 0, // ✅ No redirects
+      responseType: "arraybuffer",
+      maxContentLength: 5 * 1024 * 1024, // ✅ Max 5MB
+    });
 
-    # ✅ Check content type
-    content_type = response.headers.get('content-type', '')
-    if 'image' not in content_type:
-        return jsonify({"error": "Not an image"}), 400
+    // ✅ Check content type
+    const contentType = response.headers["content-type"] || "";
+    if (!contentType.includes("image")) {
+      return res.status(400).json({ error: "Not an image" });
+    }
 
-    # ✅ Read limited bytes
-    content = response.raw.read(5 * 1024 * 1024)  # Max 5MB
-
-    save_profile_picture(content)
-    return jsonify({"message": "Picture updated"}), 200
+    await saveProfilePicture(response.data);
+    res.json({ message: "Picture updated" });
+  },
+);
 ```
 
 ### ❌ Vulnerable: Webhook Without Validation

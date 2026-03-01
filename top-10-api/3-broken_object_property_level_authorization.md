@@ -198,38 +198,44 @@ Server Logic (Vulnerable):
 
 ## Vulnerable vs Secure Code
 
-### ❌ Vulnerable: Excessive Data Exposure (Python)
+### ❌ Vulnerable: Excessive Data Exposure
 
-```python
-# ❌ VULNERABLE – Returns entire user object
-@app.route('/api/users/<int:user_id>')
-@jwt_required()
-def get_user(user_id):
-    user = User.query.get(user_id)
-    # ⚠️ Returns ALL fields including sensitive ones
-    return jsonify(user.to_dict()), 200
-    # Response includes: password_hash, ssn, internal_role, etc.
+```typescript
+// ❌ VULNERABLE – Returns entire user object
+app.get(
+  "/api/users/:userId",
+  authenticate,
+  async (req: Request, res: Response) => {
+    const user = await User.findById(req.params.userId);
+    // ⚠️ Returns ALL fields including sensitive ones
+    res.json(user);
+    // Response includes: passwordHash, ssn, internalRole, etc.
+  },
+);
 ```
 
-### ✅ Secure: Cherry-picked Response (Python)
+### ✅ Secure: Cherry-picked Response
 
-```python
-# ✅ SECURE – Returns only safe, necessary fields
-@app.route('/api/users/<int:user_id>')
-@jwt_required()
-def get_user(user_id):
-    user = User.query.get(user_id)
+```typescript
+// ✅ SECURE – Returns only safe, necessary fields
+app.get(
+  "/api/users/:userId",
+  authenticate,
+  async (req: Request, res: Response) => {
+    const user = await User.findById(req.params.userId);
+    if (!user) return res.status(404).json({ error: "Not found" });
 
-    # ✅ Explicitly select only properties the user should see
-    safe_response = {
-        "id": user.id,
-        "name": user.name,
-        "email": user.email,
-        "avatar_url": user.avatar_url,
-        "created_at": user.created_at.isoformat()
-        # ❌ NOT including: password_hash, ssn, role, internal_notes
-    }
-    return jsonify(safe_response), 200
+    // ✅ Explicitly select only properties the user should see
+    res.json({
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      avatarUrl: user.avatarUrl,
+      createdAt: user.createdAt,
+      // ❌ NOT including: passwordHash, ssn, role, internalNotes
+    });
+  },
+);
 ```
 
 ### ❌ Vulnerable: Mass Assignment (Node.js)
@@ -551,51 +557,62 @@ arjun -u https://api.target.com/api/users/me -m PUT
 
 ### 🛠️ Mass Assignment Testing Script
 
-```python
-import requests
-import json
+```typescript
+import axios from "axios";
 
-def test_mass_assignment(url, token, original_data, injectable_fields):
-    """Test an endpoint for mass assignment vulnerability."""
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json"
+interface InjectableFields {
+  [key: string]: any;
+}
+
+async function testMassAssignment(
+  url: string,
+  token: string,
+  originalData: Record<string, any>,
+  injectableFields: InjectableFields,
+): Promise<void> {
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json",
+  };
+
+  for (const [field, value] of Object.entries(injectableFields)) {
+    // Add the extra field to the request
+    const testData = { ...originalData, [field]: value };
+
+    try {
+      const resp = await axios.put(url, testData, { headers });
+
+      if (resp.status === 200) {
+        // Check if the field was actually set
+        const check = await axios.get(url, { headers });
+
+        if (check.data[field] === value) {
+          console.log(`🚨 MASS ASSIGNMENT: '${field}' was set to '${value}'!`);
+        } else {
+          console.log(`✅ SAFE: '${field}' was ignored`);
+        }
+      }
+    } catch (e: any) {
+      console.log(`ℹ️  Request failed for '${field}': ${e.response?.status}`);
     }
+  }
+}
 
-    for field, value in injectable_fields.items():
-        # Add the extra field to the request
-        test_data = {**original_data, field: value}
-
-        # Send the request
-        resp = requests.put(url, json=test_data, headers=headers)
-
-        if resp.status_code == 200:
-            # Check if the field was actually set
-            check = requests.get(url, headers=headers)
-            response_data = check.json()
-
-            if field in response_data and response_data[field] == value:
-                print(f"🚨 MASS ASSIGNMENT: '{field}' was set to '{value}'!")
-            else:
-                print(f"✅ SAFE: '{field}' was ignored")
-        else:
-            print(f"ℹ️  Request failed for '{field}': {resp.status_code}")
-
-# Usage
-test_mass_assignment(
-    url="https://api.target.com/api/users/me",
-    token="your_jwt_token",
-    original_data={"name": "Test User"},
-    injectable_fields={
-        "role": "admin",
-        "isAdmin": True,
-        "is_verified": True,
-        "balance": 99999,
-        "discount": 100,
-        "permissions": "admin",
-        "status": "active"
-    }
-)
+// Usage
+testMassAssignment(
+  "https://api.target.com/api/users/me",
+  "your_jwt_token",
+  { name: "Test User" },
+  {
+    role: "admin",
+    isAdmin: true,
+    is_verified: true,
+    balance: 99999,
+    discount: 100,
+    permissions: "admin",
+    status: "active",
+  },
+);
 ```
 
 ---
@@ -613,33 +630,48 @@ test_mass_assignment(
 | 5   | **Disable auto-binding**        | Don't auto-bind request body to models                   |
 | 6   | **Role-based field visibility** | Different roles see different properties                 |
 
-### 🏗️ Serializer Pattern (Python)
+### 🏗️ Serializer Pattern (TypeScript / Zod)
 
-```python
-from marshmallow import Schema, fields
+```typescript
+import { z } from "zod";
 
-# ✅ Separate schemas for input and output
-class UserInputSchema(Schema):
-    """Only these fields can be RECEIVED from client."""
-    name = fields.Str(required=True, validate=validate.Length(max=100))
-    email = fields.Email()
-    bio = fields.Str(validate=validate.Length(max=500))
-    # ❌ role, is_admin, balance NOT included
+// ✅ Separate schemas for input and output
 
-class UserOutputSchema(Schema):
-    """Only these fields are SENT to client."""
-    id = fields.Int()
-    name = fields.Str()
-    email = fields.Email()
-    bio = fields.Str()
-    created_at = fields.DateTime()
-    # ❌ password_hash, ssn, internal_notes NOT included
+// Input schema: Only these fields can be RECEIVED from client
+const UserInputSchema = z.object({
+  name: z.string().max(100),
+  email: z.string().email(),
+  bio: z.string().max(500).optional(),
+  // ❌ role, isAdmin, balance NOT included
+});
 
-class AdminUserOutputSchema(UserOutputSchema):
-    """Admin gets additional fields."""
-    role = fields.Str()
-    is_verified = fields.Bool()
-    last_login_ip = fields.Str()
+// Output schema: Only these fields are SENT to client
+interface UserOutput {
+  id: number;
+  name: string;
+  email: string;
+  bio?: string;
+  createdAt: Date;
+  // ❌ passwordHash, ssn, internalNotes NOT included
+}
+
+// Admin output adds extra fields
+interface AdminUserOutput extends UserOutput {
+  role: string;
+  isVerified: boolean;
+  lastLoginIp: string;
+}
+
+// Helper to filter user output
+function toUserOutput(user: any): UserOutput {
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    bio: user.bio,
+    createdAt: user.createdAt,
+  };
+}
 ```
 
 ---

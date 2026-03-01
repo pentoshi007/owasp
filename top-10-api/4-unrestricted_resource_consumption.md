@@ -198,44 +198,57 @@ GET /api/reports/generate?from=2000-01-01&to=2025-12-31&include=all
 
 ### ❌ Vulnerable: No Rate Limiting
 
-```python
-# ❌ VULNERABLE – No rate limiting at all
-@app.route('/api/forgot_password', methods=['POST'])
-def forgot_password():
-    phone = request.json.get('phone_number')
+```typescript
+// ❌ VULNERABLE – No rate limiting at all
+app.post("/api/forgot_password", async (req: Request, res: Response) => {
+  const { phoneNumber } = req.body;
 
-    # ⚠️ No limit – can be called millions of times
-    # Each call sends an SMS at $0.05
-    sms_service.send_otp(phone)
+  // ⚠️ No limit – can be called millions of times
+  // Each call sends an SMS at $0.05
+  await smsService.sendOtp(phoneNumber);
 
-    return jsonify({"message": "OTP sent"}), 200
+  res.json({ message: "OTP sent" });
+});
 ```
 
 ### ✅ Secure: Rate Limited + Cost Controls
 
-```python
-from flask_limiter import Limiter
+```typescript
+import rateLimit from "express-rate-limit";
+import { RedisStore } from "rate-limit-redis";
 
-limiter = Limiter(app, key_func=get_remote_address)
+const otpLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000, // 1 hour
+  max: 3, // ✅ 3 attempts per hour per IP
+  message: { error: "Too many requests. Try again later." },
+});
 
-# ✅ SECURE – Rate limited with daily caps
-@app.route('/api/forgot_password', methods=['POST'])
-@limiter.limit("3 per hour")           # ✅ Per IP rate limit
-def forgot_password():
-    phone = request.json.get('phone_number')
+// ✅ SECURE – Rate limited with daily caps
+app.post(
+  "/api/forgot_password",
+  otpLimiter,
+  async (req: Request, res: Response) => {
+    const { phoneNumber } = req.body;
 
-    # ✅ Check daily SMS budget
-    if sms_service.daily_count() >= 10000:
-        return jsonify({"error": "Service temporarily unavailable"}), 503
+    // ✅ Check daily SMS budget
+    if ((await smsService.getDailyCount()) >= 10000) {
+      return res.status(503).json({ error: "Service temporarily unavailable" });
+    }
 
-    # ✅ Per-phone rate limit
-    if cache.get(f"otp_sent:{phone}"):
-        return jsonify({"error": "Please wait before requesting again"}), 429
+    // ✅ Per-phone rate limit (using Redis cache)
+    const cacheKey = `otp_sent:${phoneNumber}`;
+    if (await redis.get(cacheKey)) {
+      return res
+        .status(429)
+        .json({ error: "Please wait before requesting again" });
+    }
 
-    sms_service.send_otp(phone)
-    cache.set(f"otp_sent:{phone}", True, timeout=120)  # ✅ 2-min cooldown
+    await smsService.sendOtp(phoneNumber);
+    await redis.setex(cacheKey, 120, "true"); // ✅ 2-min cooldown
 
-    return jsonify({"message": "OTP sent"}), 200
+    res.json({ message: "OTP sent" });
+  },
+);
 ```
 
 ### ❌ Vulnerable: Unbounded Pagination
@@ -289,43 +302,55 @@ app.get("/api/users", authenticate, async (req, res) => {
 
 ### ❌ Vulnerable: No Upload Size Limit
 
-```python
-# ❌ VULNERABLE – No file size limit
-@app.route('/api/upload', methods=['POST'])
-def upload_file():
-    file = request.files['file']
-    # ⚠️ Accept any file size – even 100GB
-    file.save(f'/uploads/{file.filename}')
-    return jsonify({"message": "Uploaded"}), 200
+```typescript
+import multer from "multer";
+
+// ❌ VULNERABLE – No file size limit
+const upload = multer({ dest: "/uploads/" });
+
+app.post(
+  "/api/upload",
+  upload.single("file"),
+  (req: Request, res: Response) => {
+    // ⚠️ Accept any file size – even 100GB
+    res.json({ message: "Uploaded" });
+  },
+);
 ```
 
 ### ✅ Secure: Upload Limits
 
-```python
-# ✅ SECURE – Strict file size and type limits
-app.config['MAX_CONTENT_LENGTH'] = 5 * 1024 * 1024  # ✅ 5MB max
+```typescript
+import multer from "multer";
+import path from "path";
 
-ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif'}
+const ALLOWED_MIMETYPES = ["image/png", "image/jpeg", "image/gif"];
+const MAX_FILE_SIZE = 5 * 1024 * 1024; // ✅ 5MB max
 
-@app.route('/api/upload', methods=['POST'])
-@limiter.limit("10 per hour")  # ✅ Rate limit uploads
-def upload_file():
-    file = request.files.get('file')
-    if not file:
-        return jsonify({"error": "No file provided"}), 400
+// ✅ SECURE – Strict file size and type limits
+const secureUpload = multer({
+  dest: "/uploads/",
+  limits: { fileSize: MAX_FILE_SIZE }, // ✅ Size limit
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (![".png", ".jpg", ".jpeg", ".gif"].includes(ext)) {
+      return cb(new Error("Invalid file type"));
+    }
+    if (!ALLOWED_MIMETYPES.includes(file.mimetype)) {
+      return cb(new Error("Invalid content type"));
+    }
+    cb(null, true);
+  },
+});
 
-    # ✅ Check file extension
-    ext = file.filename.rsplit('.', 1)[-1].lower()
-    if ext not in ALLOWED_EXTENSIONS:
-        return jsonify({"error": "Invalid file type"}), 400
-
-    # ✅ Check MIME type
-    if file.content_type not in ['image/png', 'image/jpeg', 'image/gif']:
-        return jsonify({"error": "Invalid content type"}), 400
-
-    secure_name = secure_filename(file.filename)
-    file.save(os.path.join(app.config['UPLOAD_FOLDER'], secure_name))
-    return jsonify({"message": "Uploaded"}), 200
+app.post(
+  "/api/upload",
+  uploadLimiter,
+  secureUpload.single("file"),
+  (req: Request, res: Response) => {
+    res.json({ message: "Uploaded" });
+  },
+);
 ```
 
 ---
@@ -336,18 +361,23 @@ def upload_file():
 
 **Attack Script:**
 
-```python
-import requests
-import threading
+```javascript
+const axios = require("axios");
 
-def flood_sms(phone):
-    for _ in range(10000):
-        requests.post("https://api.target.com/initiate_forgot_password",
-                       json={"step": 1, "user_number": phone})
+async function floodSms(phone) {
+  for (let i = 0; i < 10000; i++) {
+    await axios.post("https://api.target.com/initiate_forgot_password", {
+      step: 1,
+      user_number: phone,
+    });
+  }
+}
 
-# Flood with multiple threads
-for i in range(10):
-    threading.Thread(target=flood_sms, args=(f"650111{i}000",)).start()
+// Flood with concurrent requests
+const promises = Array.from({ length: 10 }, (_, i) =>
+  floodSms(`650111${i}000`),
+);
+await Promise.all(promises);
 ```
 
 **Impact:** 100,000 SMS messages × $0.05 = **$5,000 in minutes**.
@@ -481,12 +511,16 @@ wrk -t12 -c400 -d30s https://api.target.com/api/endpoint
 
 ### 🛠️ GraphQL DoS Testing
 
-```python
-# Test query depth
-deep_query = "{ users { posts { comments { author { posts { comments { author { id } } } } } } } }"
+```javascript
+// Test query depth
+const deepQuery =
+  "{ users { posts { comments { author { posts { comments { author { id } } } } } } } }";
 
-# Test query breadth
-wide_query = "{ " + " ".join([f"u{i}: users {{ id }}" for i in range(100)]) + " }"
+// Test query breadth
+const wideQuery =
+  "{ " +
+  Array.from({ length: 100 }, (_, i) => `u${i}: users { id }`).join(" ") +
+  " }";
 ```
 
 ---

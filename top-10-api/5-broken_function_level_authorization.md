@@ -175,60 +175,61 @@ GET /api/management/users
 
 ### ❌ Vulnerable: No Role Check on Admin Endpoint
 
-```python
-# ❌ VULNERABLE – No role/permission verification
-@app.route('/api/admin/users/all', methods=['GET'])
-@jwt_required()  # Only checks authentication, NOT authorization
-def get_all_users():
-    # ⚠️ Any authenticated user can access this admin endpoint
-    users = User.query.all()
-    return jsonify([u.to_dict() for u in users]), 200
+```typescript
+// ❌ VULNERABLE – No role/permission verification
+app.get(
+  "/api/admin/users/all",
+  authenticate,
+  async (req: Request, res: Response) => {
+    // ⚠️ Any authenticated user can access this admin endpoint
+    const users = await User.find();
+    res.json(users);
+  },
+);
 
-@app.route('/api/admin/users/<int:id>', methods=['DELETE'])
-@jwt_required()  # Only checks authentication
-def delete_user(id):
-    # ⚠️ Any authenticated user can delete other users
-    user = User.query.get(id)
-    db.session.delete(user)
-    db.session.commit()
-    return jsonify({"message": "User deleted"}), 200
+app.delete(
+  "/api/admin/users/:id",
+  authenticate,
+  async (req: Request, res: Response) => {
+    // ⚠️ Any authenticated user can delete other users
+    await User.findByIdAndDelete(req.params.id);
+    res.json({ message: "User deleted" });
+  },
+);
 ```
 
 ### ✅ Secure: Role-Based Access Control (RBAC)
 
-```python
-from functools import wraps
+```typescript
+// ✅ SECURE – Role checking middleware
+function requireRole(...roles: string[]) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (!roles.includes(req.user.role)) {
+      return res.status(403).json({ error: "Forbidden" }); // ✅ Role check
+    }
+    next();
+  };
+}
 
-# ✅ SECURE – Role checking decorator
-def require_role(*roles):
-    def decorator(f):
-        @wraps(f)
-        def decorated_function(*args, **kwargs):
-            current_user_id = get_jwt_identity()
-            user = User.query.get(current_user_id)
+app.get(
+  "/api/admin/users/all",
+  authenticate,
+  requireRole("admin", "superadmin"), // ✅ Only admins
+  async (req: Request, res: Response) => {
+    const users = await User.find();
+    res.json(users);
+  },
+);
 
-            if user.role not in roles:
-                return jsonify({"error": "Forbidden"}), 403  # ✅ Role check
-
-            return f(*args, **kwargs)
-        return decorated_function
-    return decorator
-
-@app.route('/api/admin/users/all', methods=['GET'])
-@jwt_required()
-@require_role('admin', 'superadmin')  # ✅ Only admins
-def get_all_users():
-    users = User.query.all()
-    return jsonify([u.to_dict() for u in users]), 200
-
-@app.route('/api/admin/users/<int:id>', methods=['DELETE'])
-@jwt_required()
-@require_role('superadmin')  # ✅ Only superadmins can delete
-def delete_user(id):
-    user = User.query.get(id)
-    db.session.delete(user)
-    db.session.commit()
-    return jsonify({"message": "User deleted"}), 200
+app.delete(
+  "/api/admin/users/:id",
+  authenticate,
+  requireRole("superadmin"), // ✅ Only superadmins can delete
+  async (req: Request, res: Response) => {
+    await User.findByIdAndDelete(req.params.id);
+    res.json({ message: "User deleted" });
+  },
+);
 ```
 
 ### ❌ Vulnerable: HTTP Method Not Checked
@@ -462,36 +463,54 @@ gobuster dir -u https://api.target.com/api/ \
 
 ### 🛠️ Testing Script
 
-```python
-import requests
+```typescript
+import axios from "axios";
 
-class BFLATester:
-    def __init__(self, base_url, admin_token, user_token):
-        self.base_url = base_url
-        self.admin_headers = {"Authorization": f"Bearer {admin_token}"}
-        self.user_headers = {"Authorization": f"Bearer {user_token}"}
+class BFLATester {
+  private baseUrl: string;
+  private adminHeaders: Record<string, string>;
+  private userHeaders: Record<string, string>;
 
-    def test_endpoint(self, path, method='GET'):
-        url = f"{self.base_url}{path}"
+  constructor(baseUrl: string, adminToken: string, userToken: string) {
+    this.baseUrl = baseUrl;
+    this.adminHeaders = { Authorization: `Bearer ${adminToken}` };
+    this.userHeaders = { Authorization: `Bearer ${userToken}` };
+  }
 
-        # Test as admin (should work)
-        admin_resp = requests.request(method, url, headers=self.admin_headers)
+  async testEndpoint(path: string, method: string = "GET"): Promise<void> {
+    const url = `${this.baseUrl}${path}`;
 
-        # Test as regular user (should fail with 403)
-        user_resp = requests.request(method, url, headers=self.user_headers)
+    // Test as admin (should work)
+    const adminResp = await axios({
+      method,
+      url,
+      headers: this.adminHeaders,
+    }).catch((e) => e.response);
 
-        vulnerable = (admin_resp.status_code in [200, 201] and
-                      user_resp.status_code in [200, 201])
+    // Test as regular user (should fail with 403)
+    const userResp = await axios({
+      method,
+      url,
+      headers: this.userHeaders,
+    }).catch((e) => e.response);
 
-        status = "🚨 VULNERABLE" if vulnerable else "✅ SECURE"
-        print(f"{status} | {method} {path} | Admin: {admin_resp.status_code} | User: {user_resp.status_code}")
+    const vulnerable =
+      [200, 201].includes(adminResp?.status) &&
+      [200, 201].includes(userResp?.status);
 
-# Usage
-tester = BFLATester("https://api.target.com", admin_token, user_token)
-tester.test_endpoint("/api/admin/users")
-tester.test_endpoint("/api/admin/config")
-tester.test_endpoint("/api/users/export_all")
-tester.test_endpoint("/api/invites/new", method="POST")
+    const status = vulnerable ? "🚨 VULNERABLE" : "✅ SECURE";
+    console.log(
+      `${status} | ${method} ${path} | Admin: ${adminResp?.status} | User: ${userResp?.status}`,
+    );
+  }
+}
+
+// Usage
+const tester = new BFLATester("https://api.target.com", adminToken, userToken);
+await tester.testEndpoint("/api/admin/users");
+await tester.testEndpoint("/api/admin/config");
+await tester.testEndpoint("/api/users/export_all");
+await tester.testEndpoint("/api/invites/new", "POST");
 ```
 
 ---
@@ -511,30 +530,41 @@ tester.test_endpoint("/api/invites/new", method="POST")
 
 ### 🏗️ Architecture Pattern
 
-```python
-# ✅ Admin base controller pattern
-class AdminController:
-    """Base class for all admin endpoints. All admin routes inherit from this."""
+```typescript
+import { Router, Request, Response, NextFunction } from "express";
 
-    def __init__(self):
-        self.required_role = 'admin'
+// ✅ Admin base router pattern
+function createAdminRouter(requiredRole: string = "admin"): Router {
+  const router = Router();
 
-    def before_request(self):
-        user = get_current_user()
-        if user.role != self.required_role:
-            abort(403)
+  // All routes in this router automatically require admin role
+  router.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.user.role !== requiredRole && req.user.role !== "superadmin") {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    next();
+  });
 
-class UserManagementController(AdminController):
-    """All methods automatically require admin role."""
+  return router;
+}
 
-    def get_all_users(self):
-        return User.query.all()  # ✅ Inherits admin check
+const adminRouter = createAdminRouter();
 
-    def delete_user(self, user_id):
-        # Additional check for super-destructive actions
-        if get_current_user().role != 'superadmin':
-            abort(403)
-        User.query.get(user_id).delete()
+adminRouter.get("/users", async (req, res) => {
+  const users = await User.find(); // ✅ Inherits admin check
+  res.json(users);
+});
+
+adminRouter.delete("/users/:id", async (req, res) => {
+  // Additional check for super-destructive actions
+  if (req.user.role !== "superadmin") {
+    return res.status(403).json({ error: "Superadmin only" });
+  }
+  await User.findByIdAndDelete(req.params.id);
+  res.json({ message: "Deleted" });
+});
+
+app.use("/api/admin", authenticate, adminRouter);
 ```
 
 ---

@@ -202,120 +202,160 @@ If the third party is breached, YOUR users' data is exposed.
 
 ### ❌ Vulnerable: Old API Version Still Active
 
-```python
-# ❌ VULNERABLE – Old API v1 still running without security controls
+```typescript
+// ❌ VULNERABLE – Old API v1 still running without security controls
 
-# api/v1/routes.py (DEPRECATED but still accessible!)
-@app_v1.route('/reset_password', methods=['POST'])
-def reset_password_v1():
-    token = request.json.get('token')
-    new_password = request.json.get('password')
+// routes/v1.ts (DEPRECATED but still accessible!)
+v1Router.post("/reset_password", async (req: Request, res: Response) => {
+  const { token, password } = req.body;
 
-    # ⚠️ No rate limiting
-    # ⚠️ No CAPTCHA
-    # ⚠️ Simple 6-digit token → brute forceable
-    user = User.query.filter_by(reset_token=token).first()
-    if user:
-        user.password = hash_password(new_password)
-        db.session.commit()
-        return jsonify({"message": "Password reset"}), 200
-    return jsonify({"error": "Invalid token"}), 401
+  // ⚠️ No rate limiting
+  // ⚠️ No CAPTCHA
+  // ⚠️ Simple 6-digit token → brute forceable
+  const user = await User.findOne({ resetToken: token });
+  if (user) {
+    user.password = await hashPassword(password);
+    await user.save();
+    return res.json({ message: "Password reset" });
+  }
+  res.status(401).json({ error: "Invalid token" });
+});
 
-# api/v2/routes.py (CURRENT - secure)
-@app_v2.route('/reset_password', methods=['POST'])
-@limiter.limit("3 per hour")  # ✅ Rate limited
-def reset_password_v2():
-    # ✅ Strong token (UUID), rate limited, CAPTCHA
-    # ... secure implementation
-    pass
+// routes/v2.ts (CURRENT - secure)
+v2Router.post(
+  "/reset_password",
+  rateLimit({ windowMs: 3600000, max: 3 }), // ✅ Rate limited
+  async (req: Request, res: Response) => {
+    // ✅ Strong token (UUID), rate limited, CAPTCHA
+    // ... secure implementation
+  },
+);
 ```
 
 ### ✅ Secure: API Version Management
 
-```python
-# ✅ SECURE – Proper API version management
+```typescript
+import { Router, Request, Response, NextFunction } from "express";
 
-# config.py
-API_VERSIONS = {
-    'v1': {'status': 'deprecated', 'sunset_date': '2024-01-01', 'active': False},
-    'v2': {'status': 'current', 'sunset_date': None, 'active': True},
-    'v3': {'status': 'beta', 'sunset_date': None, 'active': True, 'internal_only': True},
+// ✅ SECURE – Proper API version management
+interface VersionConfig {
+  status: "deprecated" | "current" | "beta";
+  sunsetDate: string | null;
+  active: boolean;
+  internalOnly?: boolean;
 }
 
-# middleware.py
-def version_check_middleware():
-    """Block deprecated versions and enforce security."""
-    version = request.path.split('/')[2]  # /api/v1/...
+const API_VERSIONS: Record<string, VersionConfig> = {
+  v1: { status: "deprecated", sunsetDate: "2024-01-01", active: false },
+  v2: { status: "current", sunsetDate: null, active: true },
+  v3: { status: "beta", sunsetDate: null, active: true, internalOnly: true },
+};
 
-    config = API_VERSIONS.get(version)
-    if not config:
-        return jsonify({"error": "Unknown API version"}), 404
+// Middleware to block deprecated versions and enforce security
+function versionCheck(req: Request, res: Response, next: NextFunction) {
+  const version = req.path.split("/")[2]; // /api/v1/...
 
-    if not config['active']:
-        return jsonify({
-            "error": "This API version is deprecated",
-            "message": f"Please migrate to v2. Sunset date was {config['sunset_date']}",
-            "documentation": "https://docs.api.com/migration"
-        }), 410  # 410 Gone
+  const config = API_VERSIONS[version];
+  if (!config) {
+    return res.status(404).json({ error: "Unknown API version" });
+  }
 
-    if config.get('internal_only') and not is_internal_request(request):
-        return jsonify({"error": "This version is internal only"}), 403
+  if (!config.active) {
+    return res.status(410).json({
+      // 410 Gone
+      error: "This API version is deprecated",
+      message: `Please migrate to v2. Sunset date was ${config.sunsetDate}`,
+      documentation: "https://docs.api.com/migration",
+    });
+  }
+
+  if (config.internalOnly && !isInternalRequest(req)) {
+    return res.status(403).json({ error: "This version is internal only" });
+  }
+
+  next();
+}
+
+app.use("/api", versionCheck);
 ```
 
 ### ❌ Vulnerable: No API Documentation/Registry
 
-```python
-# ❌ VULNERABLE – Endpoints scattered with no central registry
-# Nobody knows all the endpoints that exist
+```typescript
+// ❌ VULNERABLE – Endpoints scattered with no central registry
+// Nobody knows all the endpoints that exist
 
-# team_a/routes.py
-@app.route('/api/team_a/export_users')    # Forgotten endpoint
-# team_b/routes.py
-@app.route('/api/internal/debug')          # Debug endpoint in production!
-# legacy/routes.py
-@app.route('/api/v0/admin')               # Ancient admin panel still running
+// teamA/routes.ts
+app.get('/api/team_a/export_users', ...);     // Forgotten endpoint
+// teamB/routes.ts
+app.get('/api/internal/debug', ...);           // Debug endpoint in production!
+// legacy/routes.ts
+app.get('/api/v0/admin', ...);                // Ancient admin panel still running
 ```
 
 ### ✅ Secure: Centralized API Registry
 
-```python
-# ✅ SECURE – Centralized API endpoint registry
+```typescript
+// ✅ SECURE – Centralized API endpoint registry
 
-class APIRegistry:
-    """Central registry of all API endpoints."""
+interface EndpointEntry {
+  path: string;
+  method: string;
+  version: string;
+  owner: string;
+  authRequired: boolean;
+  rateLimit?: string;
+  dataClassification: string;
+  registeredAt: Date;
+  lastReviewed: Date;
+}
 
-    _endpoints = {}
+class APIRegistry {
+  private static endpoints: Map<string, EndpointEntry> = new Map();
 
-    @classmethod
-    def register(cls, path, method, version, owner, auth_required=True,
-                 rate_limit=None, data_classification='internal'):
-        cls._endpoints[f"{method}:{path}"] = {
-            'path': path,
-            'method': method,
-            'version': version,
-            'owner': owner,
-            'auth_required': auth_required,
-            'rate_limit': rate_limit,
-            'data_classification': data_classification,
-            'registered_at': datetime.utcnow(),
-            'last_reviewed': datetime.utcnow()
-        }
+  static register(
+    path: string,
+    method: string,
+    version: string,
+    owner: string,
+    options: Partial<EndpointEntry> = {},
+  ): void {
+    const key = `${method}:${path}`;
+    this.endpoints.set(key, {
+      path,
+      method,
+      version,
+      owner,
+      authRequired: options.authRequired ?? true,
+      rateLimit: options.rateLimit,
+      dataClassification: options.dataClassification ?? "internal",
+      registeredAt: new Date(),
+      lastReviewed: new Date(),
+    });
+  }
 
-    @classmethod
-    def audit(cls):
-        """Find unregistered or stale endpoints."""
-        issues = []
-        for key, endpoint in cls._endpoints.items():
-            age = (datetime.utcnow() - endpoint['last_reviewed']).days
-            if age > 90:
-                issues.append(f"⚠️ {key}: Not reviewed in {age} days")
-        return issues
+  static audit(): string[] {
+    const issues: string[] = [];
+    for (const [key, endpoint] of this.endpoints) {
+      const ageDays = Math.floor(
+        (Date.now() - endpoint.lastReviewed.getTime()) / (1000 * 60 * 60 * 24),
+      );
+      if (ageDays > 90) {
+        issues.push(`⚠️ ${key}: Not reviewed in ${ageDays} days`);
+      }
+    }
+    return issues;
+  }
+}
 
-# Registration
-APIRegistry.register('/api/v2/users', 'GET', 'v2', 'team-auth',
-                      data_classification='pii')
-APIRegistry.register('/api/v2/products', 'GET', 'v2', 'team-catalog',
-                      auth_required=False, data_classification='public')
+// Registration
+APIRegistry.register("/api/v2/users", "GET", "v2", "team-auth", {
+  dataClassification: "pii",
+});
+APIRegistry.register("/api/v2/products", "GET", "v2", "team-catalog", {
+  authRequired: false,
+  dataClassification: "public",
+});
 ```
 
 ---

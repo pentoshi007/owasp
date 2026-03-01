@@ -226,26 +226,29 @@ KEY CONCEPTS:
 
 ### Type 4: Sensitive Data in Logs
 
-```python
-# ❌ TERRIBLE: Logging sensitive data
-logger.info(f"Login attempt: user={username}, password={password}")
-logger.info(f"Payment processed for CC: {credit_card_number}")
-logger.info(f"User SSN verified: {ssn}")
+```typescript
+import winston from "winston";
 
-# ✅ CORRECT: Mask sensitive data
-logger.info(f"Login attempt: user={username}")  # No password!
-logger.info(f"Payment processed for CC: ****{cc[-4:]}")  # Last 4 only
-logger.info(f"User SSN verified: ***-**-{ssn[-4:]}")  # Last 4 only
+const logger = winston.createLogger({
+  /* ... */
+});
 
-# ✅ BEST: Use structured logging with auto-masking
-import structlog
+// ❌ TERRIBLE: Logging sensitive data
+logger.info(`Login attempt: user=${username}, password=${password}`);
+logger.info(`Payment processed for CC: ${creditCardNumber}`);
+logger.info(`User SSN verified: ${ssn}`);
 
-logger = structlog.get_logger()
-logger.info("login_attempt",
-    user=username,
-    # password is NEVER included in the log call
-    ip=request.remote_addr
-)
+// ✅ CORRECT: Mask sensitive data
+logger.info(`Login attempt: user=${username}`); // No password!
+logger.info(`Payment processed for CC: ****${cc.slice(-4)}`);
+logger.info(`User SSN verified: ***-**-${ssn.slice(-4)}`);
+
+// ✅ BEST: Use structured logging with auto-masking
+logger.info("login_attempt", {
+  user: username,
+  // password is NEVER included in the log call
+  ip: req.ip,
+});
 ```
 
 ---
@@ -324,34 +327,53 @@ TESTING METHODOLOGY:
 
 ### 1. Comprehensive Logging
 
-```python
-# ✅ Log all security-relevant events
-import logging
-import json
-from datetime import datetime
+```typescript
+import winston from "winston";
 
-security_logger = logging.getLogger('security')
+const securityLogger = winston.createLogger({
+  level: "info",
+  format: winston.format.combine(
+    winston.format.timestamp(),
+    winston.format.json(),
+  ),
+  transports: [new winston.transports.File({ filename: "security.log" })],
+});
 
-def log_security_event(event_type, user_id, ip, details, severity='INFO'):
-    log_entry = {
-        'timestamp': datetime.utcnow().isoformat(),
-        'event_type': event_type,
-        'user_id': user_id,
-        'ip_address': ip,
-        'details': details,
-        'severity': severity,
-        'service': 'auth-service'
-    }
+// ✅ Log all security-relevant events
+function logSecurityEvent(
+  eventType: string,
+  userId: string,
+  ip: string,
+  details: string,
+  severity: string = "info",
+) {
+  // JSON format prevents log injection automatically
+  securityLogger.log({
+    level: severity,
+    timestamp: new Date().toISOString(),
+    eventType,
+    userId,
+    ip,
+    details,
+    service: "auth-service",
+  });
+}
 
-    # Encode to prevent log injection
-    safe_entry = json.dumps(log_entry)
-    security_logger.info(safe_entry)
-
-# Usage:
-log_security_event('login.failed', 'admin', '1.2.3.4',
-                   'Invalid password', severity='WARN')
-log_security_event('access.denied', 'user123', '5.6.7.8',
-                   'Attempted admin access', severity='WARN')
+// Usage:
+logSecurityEvent(
+  "login.failed",
+  "admin",
+  "1.2.3.4",
+  "Invalid password",
+  "warn",
+);
+logSecurityEvent(
+  "access.denied",
+  "user123",
+  "5.6.7.8",
+  "Attempted admin access",
+  "warn",
+);
 ```
 
 ### 2. Alerting & Monitoring
@@ -386,26 +408,26 @@ log_security_event('access.denied', 'user123', '5.6.7.8',
 
 ### 3. Honeytokens
 
-```python
-# ✅ Add honeytokens — fake data that triggers alerts
-# In database: Add fake admin account
-# Username: "admin_backup_DO_NOT_USE"
-# Any login attempt = IMMEDIATE alert
+```typescript
+// ✅ Add honeytokens — fake data that triggers alerts
+// In database: Add fake admin account
+// Username: "admin_backup_DO_NOT_USE"
+// Any login attempt = IMMEDIATE alert
 
-@app.route('/login', methods=['POST'])
-def login():
-    username = request.form['username']
+const HONEYTOKENS = ["admin_backup", "test_admin", "api_service_old"];
 
-    # Honeytoken check
-    HONEYTOKENS = ['admin_backup', 'test_admin', 'api_service_old']
-    if username in HONEYTOKENS:
-        alert_security_team(
-            f"HONEYTOKEN ACCESSED: {username} from {request.remote_addr}"
-        )
-        # Still return normal error (don't reveal the trap!)
-        return jsonify({"error": "Invalid credentials"}), 401
+app.post("/login", (req: Request, res: Response) => {
+  const { username } = req.body;
 
-    # Normal login flow...
+  // Honeytoken check
+  if (HONEYTOKENS.includes(username)) {
+    alertSecurityTeam(`HONEYTOKEN ACCESSED: ${username} from ${req.ip}`);
+    // Still return normal error (don't reveal the trap!)
+    return res.status(401).json({ error: "Invalid credentials" });
+  }
+
+  // Normal login flow...
+});
 ```
 
 ### Prevention Summary Checklist

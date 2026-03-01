@@ -236,55 +236,65 @@ POST /api/forgot_password
 
 ### ❌ Vulnerable: No Rate Limiting on Login
 
-```python
-# ❌ VULNERABLE – No brute force protection
-@app.route('/api/login', methods=['POST'])
-def login():
-    data = request.get_json()
-    user = User.query.filter_by(username=data['username']).first()
+```typescript
+// ❌ VULNERABLE – No brute force protection
+app.post("/api/login", async (req: Request, res: Response) => {
+  const { username, password } = req.body;
+  const user = await User.findOne({ username });
 
-    if user and user.check_password(data['password']):
-        token = create_access_token(identity=user.id)
-        return jsonify({"token": token}), 200
+  if (user && (await bcrypt.compare(password, user.passwordHash))) {
+    const token = jwt.sign({ sub: user.id }, process.env.JWT_SECRET!, {
+      expiresIn: "1h",
+    });
+    return res.json({ token });
+  }
 
-    # ⚠️ No rate limiting, no account lockout, no delay
-    return jsonify({"error": "Invalid credentials"}), 401
+  // ⚠️ No rate limiting, no account lockout, no delay
+  res.status(401).json({ error: "Invalid credentials" });
+});
 ```
 
 ### ✅ Secure: Rate Limiting + Account Lockout
 
-```python
-from flask_limiter import Limiter
+```typescript
+import rateLimit from "express-rate-limit";
 
-limiter = Limiter(app, key_func=get_remote_address)
+const loginLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 5, // ✅ 5 attempts per minute
+  message: { error: "Too many login attempts. Try again later." },
+});
 
-# ✅ SECURE – Rate limited + account lockout
-@app.route('/api/login', methods=['POST'])
-@limiter.limit("5 per minute")  # ✅ Rate limit
-def login():
-    data = request.get_json()
-    user = User.query.filter_by(username=data['username']).first()
+// ✅ SECURE – Rate limited + account lockout
+app.post("/api/login", loginLimiter, async (req: Request, res: Response) => {
+  const { username, password } = req.body;
+  const user = await User.findOne({ username });
+  if (!user) return res.status(401).json({ error: "Invalid credentials" });
 
-    if not user:
-        return jsonify({"error": "Invalid credentials"}), 401
+  // ✅ Check if account is locked
+  if (user.isLocked()) {
+    return res.status(429).json({ error: "Account locked. Try again later." });
+  }
 
-    # ✅ Check if account is locked
-    if user.is_locked():
-        return jsonify({"error": "Account locked. Try again later."}), 429
+  if (await bcrypt.compare(password, user.passwordHash)) {
+    user.failedAttempts = 0; // ✅ Reset on success
+    await user.save();
+    const token = jwt.sign(
+      { sub: user.id },
+      process.env.JWT_SECRET!,
+      { expiresIn: "1h" }, // ✅ Token expiry
+    );
+    return res.json({ token });
+  }
 
-    if user.check_password(data['password']):
-        user.reset_failed_attempts()  # ✅ Reset on success
-        token = create_access_token(
-            identity=user.id,
-            expires_delta=timedelta(hours=1)  # ✅ Token expiry
-        )
-        return jsonify({"token": token}), 200
+  user.failedAttempts += 1; // ✅ Track failures
+  if (user.failedAttempts >= 5) {
+    user.lockedUntil = new Date(Date.now() + 30 * 60 * 1000); // ✅ 30min lockout
+  }
+  await user.save();
 
-    user.increment_failed_attempts()  # ✅ Track failures
-    if user.failed_attempts >= 5:
-        user.lock_account(duration=timedelta(minutes=30))  # ✅ Lockout
-
-    return jsonify({"error": "Invalid credentials"}), 401
+  res.status(401).json({ error: "Invalid credentials" });
+});
 ```
 
 ### ❌ Vulnerable: JWT Without Proper Validation
@@ -339,42 +349,45 @@ app.use((req, res, next) => {
 
 ### ❌ Vulnerable: Sensitive Action Without Re-Auth
 
-```python
-# ❌ VULNERABLE – Email change without password confirmation
-@app.route('/api/account', methods=['PUT'])
-@jwt_required()
-def update_account():
-    data = request.get_json()
-    user = User.query.get(get_jwt_identity())
+```typescript
+// ❌ VULNERABLE – Email change without password confirmation
+app.put("/api/account", authenticate, async (req: Request, res: Response) => {
+  const user = await User.findById(req.user.id);
 
-    # ⚠️ Attacker with stolen token can change email → account takeover
-    user.email = data.get('email', user.email)
-    db.session.commit()
-    return jsonify({"message": "Account updated"}), 200
+  // ⚠️ Attacker with stolen token can change email → account takeover
+  user!.email = req.body.email || user!.email;
+  await user!.save();
+  res.json({ message: "Account updated" });
+});
 ```
 
 ### ✅ Secure: Re-Authentication for Sensitive Operations
 
-```python
-# ✅ SECURE – Requires current password for sensitive changes
-@app.route('/api/account', methods=['PUT'])
-@jwt_required()
-def update_account():
-    data = request.get_json()
-    user = User.query.get(get_jwt_identity())
+```typescript
+// ✅ SECURE – Requires current password for sensitive changes
+app.put("/api/account", authenticate, async (req: Request, res: Response) => {
+  const user = await User.findById(req.user.id);
+  if (!user) return res.status(404).json({ error: "User not found" });
 
-    # ✅ Require password confirmation for sensitive operations
-    if 'email' in data or 'password' in data:
-        current_password = data.get('current_password')
-        if not current_password or not user.check_password(current_password):
-            return jsonify({"error": "Current password required"}), 403
+  // ✅ Require password confirmation for sensitive operations
+  if (req.body.email || req.body.password) {
+    const { currentPassword } = req.body;
+    if (
+      !currentPassword ||
+      !(await bcrypt.compare(currentPassword, user.passwordHash))
+    ) {
+      return res.status(403).json({ error: "Current password required" });
+    }
+  }
 
-    if 'email' in data:
-        user.email = data['email']
-        send_email_verification(user.email)  # ✅ Verify new email
+  if (req.body.email) {
+    user.email = req.body.email;
+    await sendEmailVerification(user.email); // ✅ Verify new email
+  }
 
-    db.session.commit()
-    return jsonify({"message": "Account updated"}), 200
+  await user.save();
+  res.json({ message: "Account updated" });
+});
 ```
 
 ---
@@ -441,26 +454,31 @@ POST /forgot_password
 
 **Attack Steps:**
 
-```python
-import jwt
-import base64
+```javascript
+const jwt = require("jsonwebtoken");
 
-# Step 1: Decode the original token (without verification)
-original_token = "eyJhbGciOiJSUzI1NiJ9.eyJ1c2VyIjoibm9ybWFsIiwicm9sZSI6InVzZXIifQ.signature"
+// Step 1: Decode the original token (without verification)
+const originalToken =
+  "eyJhbGciOiJSUzI1NiJ9.eyJ1c2VyIjoibm9ybWFsIiwicm9sZSI6InVzZXIifQ.signature";
 
-# Step 2: Create a forged token with alg:none
-forged_payload = {
-    "user": "admin",
-    "role": "admin",
-    "exp": 9999999999
-}
+// Step 2: Create a forged token with alg:none
+const header = Buffer.from(
+  JSON.stringify({ alg: "none", typ: "JWT" }),
+).toString("base64url");
+const payload = Buffer.from(
+  JSON.stringify({
+    user: "admin",
+    role: "admin",
+    exp: 9999999999,
+  }),
+).toString("base64url");
 
-# Step 3: Create token without signature
-forged_token = jwt.encode(forged_payload, None, algorithm="none")
+// Step 3: Create token without signature
+const forgedToken = `${header}.${payload}.`;
 
-# Step 4: Use forged token
-# GET /api/admin/dashboard
-# Authorization: Bearer <forged_token>
+// Step 4: Use forged token
+// GET /api/admin/dashboard
+// Authorization: Bearer <forged_token>
 ```
 
 ---
@@ -603,44 +621,41 @@ ffuf -u https://target.com/api/login -X POST \
     -fr "Invalid credentials"
 ```
 
-### 🛠️ Python Script for Token Analysis
+### 🛠️ Node.js Script for Token Analysis
 
-```python
-import jwt
-import json
-import base64
+```typescript
+function analyzeJwt(token: string): void {
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    console.log("❌ Invalid JWT format");
+    return;
+  }
 
-def analyze_jwt(token):
-    """Analyze JWT token for common vulnerabilities."""
-    parts = token.split('.')
+  // Decode header
+  const header = JSON.parse(Buffer.from(parts[0], "base64url").toString());
+  console.log(`Algorithm: ${header.alg}`);
+  console.log(`Type: ${header.typ}`);
 
-    # Decode header
-    header = json.loads(
-        base64.urlsafe_b64decode(parts[0] + '==')
-    )
-    print(f"Algorithm: {header.get('alg')}")
-    print(f"Type: {header.get('typ')}")
+  // Decode payload
+  const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString());
+  console.log(`Payload: ${JSON.stringify(payload, null, 2)}`);
 
-    # Decode payload
-    payload = json.loads(
-        base64.urlsafe_b64decode(parts[1] + '==')
-    )
-    print(f"Payload: {json.dumps(payload, indent=2)}")
+  // Check for vulnerabilities
+  if (header.alg === "none") {
+    console.log('⚠️  VULNERABLE: Algorithm is "none"!');
+  }
 
-    # Check for vulnerabilities
-    if header.get('alg') == 'none':
-        print("⚠️  VULNERABLE: Algorithm is 'none'!")
+  if (!payload.exp) {
+    console.log("⚠️  VULNERABLE: No expiry set!");
+  }
 
-    if 'exp' not in payload:
-        print("⚠️  VULNERABLE: No expiry set!")
+  if (header.alg?.startsWith("HS") && parts[2].length < 20) {
+    console.log("⚠️  SUSPICIOUS: Short signature, possible weak key");
+  }
+}
 
-    if header.get('alg', '').startswith('HS') and len(parts[2]) < 20:
-        print("⚠️  SUSPICIOUS: Short signature, possible weak key")
-
-    return header, payload
-
-# Usage
-analyze_jwt("eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoiYWRtaW4ifQ.signature")
+// Usage
+analyzeJwt("eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoiYWRtaW4ifQ.signature");
 ```
 
 ---
@@ -664,56 +679,62 @@ analyze_jwt("eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoiYWRtaW4ifQ.signature")
 
 ### 🏗️ Secure JWT Implementation
 
-```python
-import jwt
-from datetime import datetime, timedelta
-import os
+```typescript
+import jwt from "jsonwebtoken";
+import { v4 as uuidv4 } from "uuid";
 
-class JWTManager:
-    """Secure JWT implementation with all best practices."""
+class JWTManager {
+  private secret: string;
+  private algorithm: jwt.Algorithm = "HS256"; // ✅ Explicit algorithm
+  private expiresIn: string = "1h"; // ✅ Short expiry
+  private issuer: string = "your-api.com"; // ✅ Issuer claim
+  private audience: string = "your-app"; // ✅ Audience claim
 
-    def __init__(self):
-        self.secret = os.environ['JWT_SECRET']  # ✅ From environment
-        self.algorithm = 'HS256'                 # ✅ Explicit algorithm
-        self.expiry = timedelta(hours=1)         # ✅ Short expiry
-        self.issuer = 'your-api.com'             # ✅ Issuer claim
-        self.audience = 'your-app'               # ✅ Audience claim
+  constructor() {
+    this.secret = process.env.JWT_SECRET!; // ✅ From environment
+  }
 
-    def create_token(self, user_id, role):
-        payload = {
-            'sub': user_id,
-            'role': role,
-            'iat': datetime.utcnow(),
-            'exp': datetime.utcnow() + self.expiry,  # ✅ Expiry
-            'iss': self.issuer,                        # ✅ Issuer
-            'aud': self.audience,                      # ✅ Audience
-            'jti': str(uuid.uuid4()),                  # ✅ Unique token ID
-        }
-        return jwt.encode(payload, self.secret, algorithm=self.algorithm)
+  createToken(userId: string, role: string): string {
+    const payload = {
+      sub: userId,
+      role,
+      jti: uuidv4(), // ✅ Unique token ID
+    };
+    return jwt.sign(payload, this.secret, {
+      algorithm: this.algorithm,
+      expiresIn: this.expiresIn, // ✅ Expiry
+      issuer: this.issuer, // ✅ Issuer
+      audience: this.audience, // ✅ Audience
+    });
+  }
 
-    def verify_token(self, token):
-        try:
-            decoded = jwt.decode(
-                token,
-                self.secret,
-                algorithms=[self.algorithm],        # ✅ Restrict algorithms
-                issuer=self.issuer,                 # ✅ Validate issuer
-                audience=self.audience,             # ✅ Validate audience
-                options={
-                    'require': ['exp', 'iat', 'sub', 'iss'],  # ✅ Required claims
-                    'verify_exp': True,             # ✅ Verify expiry
-                }
-            )
+  verifyToken(token: string): jwt.JwtPayload {
+    try {
+      const decoded = jwt.verify(token, this.secret, {
+        algorithms: [this.algorithm], // ✅ Restrict algorithms
+        issuer: this.issuer, // ✅ Validate issuer
+        audience: this.audience, // ✅ Validate audience
+      }) as jwt.JwtPayload;
 
-            # ✅ Optional: Check if token is blacklisted (for logout)
-            if self.is_blacklisted(decoded.get('jti')):
-                raise jwt.InvalidTokenError('Token revoked')
+      // ✅ Optional: Check if token is blacklisted (for logout)
+      if (this.isBlacklisted(decoded.jti!)) {
+        throw new Error("Token revoked");
+      }
 
-            return decoded
-        except jwt.ExpiredSignatureError:
-            raise AuthError('Token expired')
-        except jwt.InvalidTokenError as e:
-            raise AuthError(f'Invalid token: {str(e)}')
+      return decoded;
+    } catch (err: any) {
+      if (err.name === "TokenExpiredError") {
+        throw new AuthError("Token expired");
+      }
+      throw new AuthError(`Invalid token: ${err.message}`);
+    }
+  }
+
+  private isBlacklisted(jti: string): boolean {
+    // Check against a token blacklist (Redis, DB, etc.)
+    return false;
+  }
+}
 ```
 
 ---

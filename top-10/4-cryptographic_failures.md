@@ -227,56 +227,63 @@ POST https://example.com/login HTTP/1.1
 
 ### Type 2: Weak Password Storage
 
-```python
-# ❌ TERRIBLE: Plaintext
-def store_password(password):
-    db.save(password)  # Stored as "MyPassword123"
+```typescript
+import crypto from "crypto";
+import argon2 from "argon2";
 
-# ❌ BAD: Simple MD5 hash
-import hashlib
-def store_password(password):
-    hash = hashlib.md5(password.encode()).hexdigest()
-    db.save(hash)  # Crackable with rainbow tables in seconds!
+// ❌ TERRIBLE: Plaintext
+function storePasswordBad(password: string) {
+  db.save(password); // Stored as "MyPassword123"
+}
 
-# ❌ BAD: SHA-256 without salt
-def store_password(password):
-    hash = hashlib.sha256(password.encode()).hexdigest()
-    db.save(hash)  # Still vulnerable to rainbow tables!
+// ❌ BAD: Simple MD5 hash
+function storePasswordMd5(password: string) {
+  const hash = crypto.createHash("md5").update(password).digest("hex");
+  db.save(hash); // Crackable with rainbow tables in seconds!
+}
 
-# ✅ CORRECT: Argon2id with salt
-from argon2 import PasswordHasher
-ph = PasswordHasher(
-    time_cost=3,        # Number of iterations
-    memory_cost=65536,  # Memory usage in KB (64MB)
-    parallelism=4       # Number of threads
-)
+// ❌ BAD: SHA-256 without salt
+function storePasswordSha256(password: string) {
+  const hash = crypto.createHash("sha256").update(password).digest("hex");
+  db.save(hash); // Still vulnerable to rainbow tables!
+}
 
-def store_password(password):
-    hash = ph.hash(password)  # Salt auto-generated
-    db.save(hash)
+// ✅ CORRECT: Argon2id with salt
+async function storePassword(password: string): Promise<void> {
+  const hash = await argon2.hash(password, {
+    type: argon2.argon2id,
+    memoryCost: 65536, // 64 MB
+    timeCost: 3, // Number of iterations
+    parallelism: 4, // Number of threads
+  });
+  db.save(hash); // Salt auto-generated
+}
 
-def verify_password(password, stored_hash):
-    return ph.verify(stored_hash, password)
+async function verifyPassword(
+  password: string,
+  storedHash: string,
+): Promise<boolean> {
+  return argon2.verify(storedHash, password);
+}
 ```
 
 ### Type 3: Hardcoded or Leaked Crypto Keys
 
-```python
-# ❌ TERRIBLE: Hardcoded secret key
-SECRET_KEY = "my-super-secret-key-12345"
-JWT_SECRET = "password123"
+```typescript
+// ❌ TERRIBLE: Hardcoded secret key
+const SECRET_KEY = "my-super-secret-key-12345";
+const JWT_SECRET = "password123";
 
-# ❌ BAD: Key committed to Git
-# In .env file that's committed:
-DATABASE_ENCRYPTION_KEY=aGVsbG8td29ybGQtMTIzNDU2
+// ❌ BAD: Key committed to Git
+// In .env file that's committed:
+// DATABASE_ENCRYPTION_KEY=aGVsbG8td29ybGQtMTIzNDU2
 
-# ✅ CORRECT: Key from secure source
-import os
-SECRET_KEY = os.environ.get('SECRET_KEY')  # From environment variable
+// ✅ CORRECT: Key from secure source
+const SECRET = process.env.SECRET_KEY!; // From environment variable
 
-# ✅ BEST: Key from HSM or cloud KMS
-from aws_encryption_sdk import KMSMasterKeyProvider
-key_provider = KMSMasterKeyProvider(key_ids=['arn:aws:kms:...'])
+// ✅ BEST: Key from cloud KMS
+import { KMSClient, EncryptCommand } from "@aws-sdk/client-kms";
+const kmsClient = new KMSClient({ region: "us-east-1" });
 ```
 
 ### Type 4: Deprecated Algorithms
@@ -507,78 +514,89 @@ server {
 
 ### 3. Strong Password Hashing
 
-```python
-# ✅ Using Argon2id (RECOMMENDED)
-from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError
+```typescript
+import argon2 from "argon2";
 
-ph = PasswordHasher(
-    time_cost=3,
-    memory_cost=65536,  # 64 MB
-    parallelism=4,
-    hash_len=32,
-    salt_len=16
-)
+// ✅ Using Argon2id (RECOMMENDED)
+async function hashPassword(password: string): Promise<string> {
+  return argon2.hash(password, {
+    type: argon2.argon2id,
+    memoryCost: 65536, // 64 MB
+    timeCost: 3,
+    parallelism: 4,
+    hashLength: 32,
+    saltLength: 16,
+  });
+}
+// Result: $argon2id$v=19$m=65536,t=3,p=4$...
 
-# Hash password
-hashed = ph.hash("user_password")
-# Result: $argon2id$v=19$m=65536,t=3,p=4$...
-
-# Verify password
-try:
-    ph.verify(hashed, "user_password")
-    # Check if rehash needed (params changed)
-    if ph.check_needs_rehash(hashed):
-        new_hash = ph.hash("user_password")
-        # Update stored hash
-except VerifyMismatchError:
-    print("Invalid password")
+async function verifyPassword(
+  storedHash: string,
+  password: string,
+): Promise<boolean> {
+  try {
+    const valid = await argon2.verify(storedHash, password);
+    if (valid && argon2.needsRehash(storedHash)) {
+      const newHash = await hashPassword(password);
+      // Update stored hash in database
+    }
+    return valid;
+  } catch {
+    return false; // Invalid password
+  }
+}
 ```
 
 ### 4. Proper Key Management
 
-```python
-# ✅ Use environment variables for secrets
-import os
+```typescript
+// ✅ Use environment variables for secrets
+const SECRET_KEY = process.env.SECRET_KEY!;
+const DB_ENCRYPTION_KEY = process.env.DB_ENCRYPTION_KEY!;
 
-SECRET_KEY = os.environ['SECRET_KEY']
-DB_ENCRYPTION_KEY = os.environ['DB_ENCRYPTION_KEY']
+// ✅ Use cloud KMS for production
+import { KMSClient, EncryptCommand, DecryptCommand } from "@aws-sdk/client-kms";
+const kms = new KMSClient({ region: "us-east-1" });
 
-# ✅ Use cloud KMS for production
-import boto3
+// Encrypt data
+const encryptResponse = await kms.send(
+  new EncryptCommand({
+    KeyId: "arn:aws:kms:us-east-1:1234567890:key/uuid",
+    Plaintext: Buffer.from("sensitive data"),
+  }),
+);
+const ciphertext = encryptResponse.CiphertextBlob;
 
-kms = boto3.client('kms')
-
-# Encrypt data
-response = kms.encrypt(
-    KeyId='arn:aws:kms:us-east-1:1234567890:key/uuid',
-    Plaintext=b'sensitive data'
-)
-ciphertext = response['CiphertextBlob']
-
-# Decrypt data
-response = kms.decrypt(CiphertextBlob=ciphertext)
-plaintext = response['Plaintext']
+// Decrypt data
+const decryptResponse = await kms.send(
+  new DecryptCommand({
+    CiphertextBlob: ciphertext,
+  }),
+);
+const plaintext = decryptResponse.Plaintext;
 ```
 
 ### 5. Use Authenticated Encryption (AEAD)
 
-```python
-# ✅ AES-256-GCM (Authenticated Encryption)
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-import os
+```typescript
+import crypto from "crypto";
 
-# Generate a random 256-bit key
-key = AESGCM.generate_key(bit_length=256)
+// ✅ AES-256-GCM (Authenticated Encryption)
+const key = crypto.randomBytes(32); // 256-bit key
 
-# Encrypt
-aesgcm = AESGCM(key)
-nonce = os.urandom(12)  # MUST be unique per encryption!
-ciphertext = aesgcm.encrypt(nonce, plaintext, associated_data)
+// Encrypt
+const nonce = crypto.randomBytes(12); // MUST be unique per encryption!
+const cipher = crypto.createCipheriv("aes-256-gcm", key, nonce);
+let ciphertext = cipher.update(plaintext, "utf8", "hex");
+ciphertext += cipher.final("hex");
+const authTag = cipher.getAuthTag(); // Integrity tag
 
-# Decrypt (automatically verifies integrity!)
-plaintext = aesgcm.decrypt(nonce, ciphertext, associated_data)
-# If tampered → InvalidTag exception (NOT a decryption error)
+// Decrypt (automatically verifies integrity!)
+const decipher = crypto.createDecipheriv("aes-256-gcm", key, nonce);
+decipher.setAuthTag(authTag);
+let decrypted = decipher.update(ciphertext, "hex", "utf8");
+decrypted += decipher.final("utf8");
+// If tampered → "Unsupported state or unable to authenticate data" error
 ```
 
 ### Prevention Summary Checklist
